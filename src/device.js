@@ -320,12 +320,22 @@ function colLabel(info) {
 }
 
 /**
- * Write `frame` to an open HID device and wait for a valid 17-byte response
- * (or timeout). Accepts 17- or 18-byte input reports (some platforms prepend
- * the report id). Tries the plain write path first (matches the vendor DLL's
- * WriteFile on the same handle), then feature-report write as a fallback.
+ * Write `frame` to an open HID device and wait for the MATCHING response.
+ *
+ * CRITICAL (real-hardware bug fix): the device answers commands we send with
+ * expectReply=false too (e.g. SET_PC_DRIVER_STATUS 0x01 returns a frame on
+ * real hardware). If we don't consume those, the stale frame sits in the HID
+ * buffer and gets mistaken for the answer to the NEXT command, desyncing the
+ * whole request/response chain. So this function ONLY accepts a frame whose
+ * command byte matches the request's — anything else (stale responses,
+ * unsolicited mouse-movement reports) is ignored and we keep waiting.
+ *
+ * Accepts 17- or 18-byte input reports (some platforms prepend the report
+ * id). Tries the plain write path first (matches the vendor DLL's WriteFile
+ * on the same handle), then feature-report write as a fallback.
  */
 function exchange(dev, frame, timeoutMs = 500) {
+  const wantCmd = frame[1];
   return new Promise((resolve) => {
     let settled = false;
     const done = (v) => {
@@ -344,9 +354,11 @@ function exchange(dev, frame, timeoutMs = 500) {
     const onData = (data) => {
       const buf = Buffer.from(data);
       const f = buf.length === FRAME_LEN + 1 ? buf.subarray(1) : buf;
-      if (f.length >= FRAME_LEN && parseFrame(f.subarray(0, FRAME_LEN))) {
-        done(f.subarray(0, FRAME_LEN));
-      }
+      if (f.length < FRAME_LEN) return;
+      // Only accept a VALID frame whose command matches what we asked for.
+      if (!parseFrame(f.subarray(0, FRAME_LEN))) return;
+      if (f[1] !== wantCmd) return; // stale/unsolicited — ignore, keep waiting
+      done(f.subarray(0, FRAME_LEN));
     };
     try {
       dev.on('data', onData);
@@ -368,7 +380,11 @@ function exchange(dev, frame, timeoutMs = 500) {
         if (settled) return;
         try {
           const f = Buffer.from(dev.getFeatureReport(0x08, FRAME_LEN - 1));
-          if (f.length >= FRAME_LEN && parseFrame(f.subarray(0, FRAME_LEN))) {
+          if (
+            f.length >= FRAME_LEN &&
+            parseFrame(f.subarray(0, FRAME_LEN)) &&
+            f[1] === wantCmd
+          ) {
             done(f.subarray(0, FRAME_LEN));
           }
         } catch (e) {
@@ -379,6 +395,15 @@ function exchange(dev, frame, timeoutMs = 500) {
       done(null);
     }
   });
+}
+
+/**
+ * Send a command and DISCARD any response it provokes (for ack-style commands
+ * that still return a frame on real hardware, like SET_PC_DRIVER_STATUS).
+ * Waits briefly for a matching frame so it doesn't leak into the next exchange.
+ */
+async function drain(dev, frame, timeoutMs = 120) {
+  await exchange(dev, frame, timeoutMs);
 }
 
 /** Probe one open device with one frame; resolves to a valid frame or null. */
@@ -418,6 +443,8 @@ class ConnectionManager {
 
   async open() {
     // Announce driver present (the vendor hub does this on connect).
+    // On real hardware this command RETURNS a frame, so we must consume it
+    // (drain) or it desyncs the next read. expectReply=false now drains.
     await this._transact(buildSimpleCommand(CMD.SET_PC_DRIVER_STATUS, 1), false);
   }
 
@@ -426,13 +453,24 @@ class ConnectionManager {
     await this.transport.close();
   }
 
-  /** Queue a transaction so only one is in flight. */
+  /**
+   * Queue a transaction so only one is in flight.
+   * expectReply=true  -> wait for the matching response frame, return it.
+   * expectReply=false -> send and DRAIN any matching response (so ack-style
+   *                     commands that still return a frame on real hardware
+   *                     don't leak a stale frame into the next exchange).
+   */
   _transact(frame, expectReply = true) {
     const run = async () => {
       for (let attempt = 0; attempt < this.retries; attempt++) {
         const resp = await this.transport.send(frame);
-        if (!expectReply) return null;
-        if (resp && parseFrame(resp)) return resp;
+        if (expectReply) {
+          if (resp && parseFrame(resp)) return resp;
+        } else {
+          // Drain path: transport.send already waited for a matching frame
+          // (or timed out). Either way the channel is clean now.
+          return null;
+        }
       }
       return null;
     };

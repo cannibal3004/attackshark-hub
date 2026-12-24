@@ -245,6 +245,85 @@ console.log('\n== HidDevice discovery with signed IDs ==');
     assert.strictEqual(proto.VID, 0x3554);
   });
 
+  // --- desync regression (real-hardware bug, 2026-12-24) ------------------
+  // On real hardware, ack-style commands like SET_PC_DRIVER_STATUS (0x01)
+  // RETURN a frame. If the app doesn't consume it, the stale frame is mistaken
+  // for the answer to the NEXT command and the whole read chain desyncs
+  // ("connected" but every read fails). exchange() must only accept a frame
+  // whose command matches the request, and expectReply=false must drain.
+  console.log('\n== desync regression (stale ack frames) ==');
+
+  await atest('ack-style command that RETURNS a frame does not desync reads', async () => {
+    fakeState.devices = [
+      { vendorId: 0x3554, productId: -2793, product: 'Mouse', path: '\\\\?\\hid#desync' },
+    ];
+    fakeState.responders = {
+      '\\\\?\\hid#desync': (frame) => {
+        // Answer EVERY command with a matching frame, INCLUDING 0x01
+        // (SET_PC_DRIVER_STATUS) — this is what real hardware does.
+        const resp = Buffer.alloc(proto.FRAME_LEN);
+        resp[0] = 0x08;
+        resp[1] = frame[1];
+        if (frame[1] === proto.CMD.READ_ONLINE) resp[6] = 1;
+        if (frame[1] === proto.CMD.SET_PC_DRIVER_STATUS) resp[6] = 1;
+        if (frame[1] === proto.CMD.READ_BATTERY) {
+          resp[6] = 42;
+          resp[7] = 0x2c;
+          resp[8] = 0x0f; // 0x0f2c = 3884 mV
+        }
+        resp[16] = proto.checksum(resp.subarray(0, 16));
+        return resp;
+      },
+    };
+    const mgr = await ConnectionManager.openHid(proto.VID, 0xf517);
+    // open() sends SET_PC_DRIVER_STATUS(1) which returns a frame — it must be
+    // drained, not left to poison the battery read.
+    const b = await mgr.battery();
+    assert.ok(b, 'battery should return a frame, not time out');
+    assert.strictEqual(b.percent, 42, 'battery percent must be 42, not a stale 0x01 frame');
+    assert.strictEqual(b.mv, 0x0f2c);
+    await mgr.close();
+  });
+
+  await atest('exchange ignores frames whose cmd does not match the request', async () => {
+    // A device that emits a stale/wrong-cmd frame first, then the right one.
+    fakeState.devices = [
+      { vendorId: 0x3554, productId: -2793, product: 'Mouse', path: '\\\\?\\hid#stale' },
+    ];
+    let sent = 0;
+    fakeState.responders = {
+      '\\\\?\\hid#stale': (frame) => {
+        sent++;
+        const resp = Buffer.alloc(proto.FRAME_LEN);
+        resp[0] = 0x08;
+        if (frame[1] === proto.CMD.READ_ONLINE) {
+          resp[1] = proto.CMD.READ_ONLINE;
+          resp[6] = 1;
+        } else if (frame[1] === proto.CMD.READ_BATTERY) {
+          // First battery attempt: emit a STALE online frame (wrong cmd).
+          // Second: emit the real battery frame.
+          if (sent % 2 === 1) {
+            resp[1] = proto.CMD.READ_ONLINE; // wrong cmd — must be ignored
+            resp[6] = 1;
+          } else {
+            resp[1] = proto.CMD.READ_BATTERY;
+            resp[6] = 55;
+            resp[7] = 0x18;
+            resp[8] = 0x0f;
+          }
+        }
+        resp[16] = proto.checksum(resp.subarray(0, 16));
+        return resp;
+      },
+    };
+    const mgr = await ConnectionManager.openHid(proto.VID, 0xf517);
+    const b = await mgr.battery();
+    // Must NOT have accepted the stale online frame as a battery answer.
+    assert.ok(b, 'battery should eventually get the matching frame');
+    assert.strictEqual(b.percent, 55);
+    await mgr.close();
+  });
+
   console.log(`\n${passed} passed, ${failed} failed\n`);
   process.exit(failed ? 1 : 0);
 })();
