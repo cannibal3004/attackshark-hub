@@ -14,7 +14,7 @@
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const { ConnectionManager } = require('./device');
-const { VID, PIDS, INTERFACE_ID } = require('./protocol');
+const { VID, PIDS } = require('./protocol');
 
 const USE_MOCK = process.env.ATTACKSHARK_MOCK === '1' || process.argv.includes('--mock');
 
@@ -52,16 +52,23 @@ ipcMain.handle('as:connect', async (_evt, opts = {}) => {
     }
     // Try each known PID until one opens.
     const pids = [...PIDS.USB, ...PIDS.WIRELESS8];
-    let lastErr = null;
+    const errors = [];
     for (const pid of pids) {
       try {
-        manager = await ConnectionManager.openHid(VID, pid, INTERFACE_ID);
-        return { ok: true, mock: false, pid: '0x' + pid.toString(16) };
+        manager = await ConnectionManager.openHid(VID, pid);
+        const d = manager.deviceInfo || {};
+        return {
+          ok: true,
+          mock: false,
+          pid: '0x' + pid.toString(16),
+          product: d.product || '(unknown product)',
+          path: d.path || '',
+        };
       } catch (e) {
-        lastErr = e;
+        errors.push(e.message);
       }
     }
-    return { ok: false, error: lastErr ? lastErr.message : 'no device found' };
+    return { ok: false, error: errors.join('\n') || 'no device found' };
   } catch (e) {
     return { ok: false, error: e.message };
   }

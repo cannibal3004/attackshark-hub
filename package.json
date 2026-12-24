@@ -6,7 +6,7 @@
   "scripts": {
     "start": "electron .",
     "start:mock": "cross-env ATTACKSHARK_MOCK=1 electron .",
-    "test": "node test/run-tests.js",
+    "test": "node test/run-tests.js && node test/hid-normalize-test.js",
     "rebuild": "electron-rebuild -f -w node-hid"
   },
   "license": "MIT",

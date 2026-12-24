@@ -175,63 +175,153 @@ class MockDevice {
 // node-hid backend
 // ---------------------------------------------------------------------------
 /**
- * Real device over node-hid. The vendor hub uses two handles (feature +
- * overlapped I/O); node-hid's writeFeatureReport/readFeatureReport maps to
- * the feature handle, write/read to the I/O handle. We try output reports
- * first and fall back to feature reports, matching the DLL's behaviour.
+ * node-hid returns vendorId/productId as SIGNED 16-bit integers on Windows
+ * (and inconsistently across versions/platforms), e.g. PID 0xf517 arrives
+ * as -2793. Normalise to unsigned before comparing.
+ */
+function normalizeId(v) {
+  return (v >>> 0) & 0xffff;
+}
+
+/**
+ * Real device over node-hid. The vendor hub opens the device with
+ * GENERIC_READ|GENERIC_WRITE and does overlapped ReadFile on the input
+ * handle + synchronous WriteFile on the same handle — i.e. one handle,
+ * input-report writes and input reports back. node-hid's `write()` (without
+ * a report-id prefix) maps to that path; `writeReport()` prepends a report
+ * id which the device may or may not expect, so we try `write()` first.
+ *
+ * The mouse and the dongle can present MULTIPLE HID interfaces under the
+ * same VID/PID (mouse collection + possibly a consumer-control collection).
+ * We enumerate every matching interface and PROBE each with a harmless
+ * read until one answers with a valid protocol frame. That also covers the
+ * "only the receiver plugged in" case, where the dongle is the device.
  */
 class HidDevice {
-  constructor(vid, pid, interfaceId = 1) {
-    this.vid = vid;
-    this.pid = pid;
-    this.interfaceId = interfaceId;
+  constructor(vid, pid) {
+    this.vid = normalizeId(vid);
+    this.pid = normalizeId(pid);
     this.device = null;
+    this.info = null;
   }
 
-  async open() {
+  /**
+   * Open + probe. Returns the device info of the interface that speaks the
+   * protocol. Throws with a descriptive message otherwise.
+   */
+  async open({ probe = true } = {}) {
     // Lazy-require so the app runs without node-hid installed (mock mode).
     const HID = require('node-hid');
-    this._HID = HID;
-    const devices = HID.devices().filter(
-      (d) => d.vendorId === this.vid && d.productId === this.pid
+    const all = HID.devices();
+    const candidates = all.filter(
+      (d) => normalizeId(d.vendorId) === this.vid && normalizeId(d.productId) === this.pid
     );
-    if (!devices.length) {
+    if (!candidates.length) {
+      const seen = [...new Set(
+        all.map((d) => `0x${normalizeId(d.vendorId).toString(16)}:0x${normalizeId(d.productId).toString(16)}`)
+      )].join(', ');
       throw new Error(
-        `No Attack Shark device found (VID 0x${this.vid.toString(16)} PID 0x${this.pid.toString(16)}). ` +
-          'Is the mouse/dongle plugged in? Try Demo mode if not.'
+        `No device with VID 0x${this.vid.toString(16)} PID 0x${this.pid.toString(16)}.\n` +
+          `HID devices seen: ${seen || '(none)'}.\n` +
+          'Check Device Manager for an unknown device under "Human Interface Devices".'
       );
     }
-    const info = devices[0];
-    this.device = new HID.HID(info.path);
-    return info;
+
+    const errors = [];
+    for (const info of candidates) {
+      let dev = null;
+      try {
+        dev = new HID.HID(info.path);
+      } catch (e) {
+        errors.push(`${info.path}: open failed (${e.message})`);
+        continue;
+      }
+      this.device = dev;
+      this.info = info;
+      if (!probe) return info; // caller accepts the first candidate
+      const resp = await this._probe();
+      if (resp) return info;
+      errors.push(`${info.path}: no protocol response`);
+      try {
+        dev.close();
+      } catch (e) {
+        /* ignore */
+      }
+      this.device = null;
+    }
+    throw new Error(
+      `Found ${candidates.length} interface(s) for VID 0x${this.vid.toString(16)} ` +
+        `PID 0x${this.pid.toString(16)} but none answered the protocol:\n` +
+        errors.map((e) => '  - ' + e).join('\n')
+    );
+  }
+
+  /** One probe exchange; resolves to a valid response frame or null. */
+  _probe(timeoutMs = 400) {
+    const frame = buildSimpleCommand(CMD.READ_ONLINE);
+    return this._exchange(frame, timeoutMs);
+  }
+
+  /**
+   * Write a frame and wait for a valid 17-byte response (or timeout).
+   * Response arrives on the input-report stream ('data' event). We also try
+   * a feature-report read as a secondary path, since the vendor DLL uses a
+   * feature handle for some operations.
+   */
+  _exchange(frame, timeoutMs = 500) {
+    if (!this.device) throw new Error('device not open');
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (v) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          try {
+            this.device.removeListener('data', onData);
+          } catch (e) {
+            /* ignore */
+          }
+          resolve(v);
+        }
+      };
+      const timer = setTimeout(() => done(null), timeoutMs);
+      const onData = (data) => {
+        const buf = Buffer.from(data);
+        // Some platforms prepend the report id; accept 17- or 18-byte reads.
+        const f = buf.length === FRAME_LEN + 1 ? buf.subarray(1) : buf;
+        if (f.length >= FRAME_LEN && parseFrame(f.subarray(0, FRAME_LEN))) {
+          done(f.subarray(0, FRAME_LEN));
+        }
+      };
+      try {
+        this.device.on('data', onData);
+        // Prefer the plain write path (matches the vendor DLL's WriteFile on
+        // the same handle); feature report is the fallback.
+        try {
+          this.device.write(frame);
+        } catch (e) {
+          this.device.writeFeatureReport(frame);
+        }
+        // Secondary: feature-report read (the vendor DLL's feature handle).
+        setTimeout(() => {
+          if (settled) return;
+          try {
+            const f = Buffer.from(this.device.getFeatureReport(0x08, FRAME_LEN - 1));
+            if (f.length >= FRAME_LEN && parseFrame(f.subarray(0, FRAME_LEN))) {
+              done(f.subarray(0, FRAME_LEN));
+            }
+          } catch (e) {
+            /* not supported on this interface */
+          }
+        }, 80);
+      } catch (e) {
+        done(null);
+      }
+    });
   }
 
   async send(frame) {
-    if (!this.device) throw new Error('device not open');
-    // Try an output report first (report id 0x08), then feature report.
-    try {
-      this.device.writeReport ? this.device.writeReport(frame) : this.device.write(frame);
-    } catch (e) {
-      try {
-        this.device.writeFeatureReport(frame);
-      } catch (e2) {
-        throw new Error(`write failed: ${e.message} / ${e2.message}`);
-      }
-    }
-    // Read the response (blocking with timeout).
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), 300);
-      try {
-        this.device.read((err, data) => {
-          clearTimeout(timer);
-          if (err) return resolve(null);
-          resolve(Buffer.from(data));
-        });
-      } catch (e) {
-        clearTimeout(timer);
-        resolve(null);
-      }
-    });
+    return this._exchange(frame);
   }
 
   async close() {
@@ -268,8 +358,8 @@ class ConnectionManager {
     return mgr;
   }
 
-  static async openHid(vid, pid, interfaceId) {
-    const hid = new HidDevice(vid, pid, interfaceId);
+  static async openHid(vid, pid) {
+    const hid = new HidDevice(vid, pid);
     const info = await hid.open();
     const mgr = new ConnectionManager(hid);
     mgr.deviceInfo = info;

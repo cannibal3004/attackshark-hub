@@ -54,6 +54,14 @@ npm test             # protocol + device unit tests (plain Node, no Electron)
   `npm run rebuild` (runs `electron-rebuild -f -w node-hid`). On Windows this
   usually just works; on Linux you may need `sudo apt install libudev-dev`
   and udev rules for the device (VID `0x0de2`).
+- **Device not found?** The connect flow probes every HID interface matching
+  the VID/PID (node-hid reports IDs as *signed* 16-bit values on Windows —
+  the app normalises them, so `0xf517` arriving as `-2793` still matches).
+  If it still fails, the error now lists every HID device Windows can see —
+  check that your mouse/receiver appears there (Device Manager → Human
+  Interface Devices). The mouse and the receiver may enumerate under
+  *different* PIDs; if yours doesn't match the known list above, tell us the
+  VID:PID it shows and we'll add it.
 
 ## Device identity
 
