@@ -1,0 +1,339 @@
+/**
+ * Attack Shark Mouse Hub — renderer logic.
+ * Talks to the main process only through window.attackshark (the preload
+ * bridge). No node access here (contextIsolation + sandbox).
+ */
+'use strict';
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+let connected = false;
+let config = null;
+
+// --- helpers ---------------------------------------------------------------
+function setConnected(on, label) {
+  connected = on;
+  $('#status-dot').className = 'dot ' + (on ? 'on' : 'off');
+  $('#status-text').textContent = label || (on ? 'Connected' : 'Disconnected');
+  $$('#tab-status button, #tab-buttons button, #tab-dpi button, #tab-macros button, #tab-lighting button, #tab-raw button')
+    .forEach((b) => (b.disabled = !on && b.id !== 'btn-connect' && b.id !== 'btn-mock'));
+}
+
+function hex(n, bytes = 2) {
+  return n.toString(16).padStart(bytes * 2, '0');
+}
+
+function flashMsg(id, text, ok = true) {
+  const el = $(id);
+  el.textContent = text;
+  el.style.color = ok ? 'var(--accent)' : 'var(--danger)';
+  setTimeout(() => {
+    el.textContent = '';
+  }, 4000);
+}
+
+// --- tabs --------------------------------------------------------------------
+$$('.tab').forEach((t) => {
+  t.addEventListener('click', () => {
+    $$('.tab').forEach((x) => x.classList.remove('active'));
+    $$('.panel').forEach((x) => x.classList.remove('active'));
+    t.classList.add('active');
+    $('#tab-' + t.dataset.tab).classList.add('active');
+  });
+});
+
+// --- connection --------------------------------------------------------------
+$('#btn-connect').addEventListener('click', async () => {
+  setConnected(false, 'Connecting…');
+  const res = await window.attackshark.connect();
+  if (res.ok) {
+    setConnected(true, res.mock ? 'Demo (mock device)' : 'Connected ' + (res.pid || ''));
+    await refresh();
+  } else {
+    setConnected(false, 'Not found');
+    alert('Could not connect: ' + (res.error || 'unknown error') +
+      '\n\nTip: use the Demo button to explore the UI without hardware.');
+  }
+});
+
+$('#btn-mock').addEventListener('click', async () => {
+  setConnected(false, 'Starting demo…');
+  const res = await window.attackshark.connect({ mock: true });
+  if (res.ok) {
+    setConnected(true, 'Demo (mock device)');
+    await refresh();
+  } else {
+    setConnected(false, 'Demo failed');
+  }
+});
+
+// --- status rendering --------------------------------------------------------
+function renderStatus(s) {
+  if (!s.connected) return;
+  const b = s.battery || {};
+  const pct = b.percent != null ? b.percent : 0;
+  $('#battery-fill').style.width = pct + '%';
+  $('#battery-text').textContent = pct + '%';
+  $('#battery-detail').textContent =
+    b.mv != null ? `${b.mv} mV${b.charging ? ' · charging' : ''}` : '';
+  const v = s.version || {};
+  $('#fw-text').textContent = v.major != null ? `v${v.major}.${v.minor}` : '—';
+
+  const sel = $('#profile-select');
+  sel.innerHTML = '';
+  const count = config ? config.buttonCount : 6;
+  for (let i = 0; i < count; i++) {
+    const o = document.createElement('option');
+    o.value = i;
+    o.textContent = 'Profile ' + (i + 1);
+    if (config && config.profileIndex === i) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+
+// --- button map --------------------------------------------------------------
+const BUTTON_NAMES = ['Left', 'Right', 'Middle', 'Back', 'Forward', 'DPI', 'Side1', 'Side2'];
+
+function renderButtons() {
+  const wrap = $('#button-map');
+  wrap.innerHTML = '';
+  if (!config) return;
+  const table = document.createElement('table');
+  table.innerHTML = '<tr><th>Button</th><th>Type</th><th>Code</th><th>Arg</th></tr>';
+  config.buttons.forEach((btn, i) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${BUTTON_NAMES[i] || 'Btn ' + (i + 1)}</td>
+      <td><input type="number" data-i="${i}" data-k="type" value="${btn.type}" min="0" max="255" style="width:70px"></td>
+      <td><input type="number" data-i="${i}" data-k="code" value="${btn.code}" min="0" max="255" style="width:70px"></td>
+      <td><input type="number" data-i="${i}" data-k="arg" value="${btn.arg}" min="0" max="255" style="width:70px"></td>`;
+    table.appendChild(tr);
+  });
+  wrap.appendChild(table);
+}
+
+$('#btn-buttons-apply').addEventListener('click', async () => {
+  if (!config) return;
+  // Rebuild the 32-byte button region (primary layer @ 0x0C) with check bytes.
+  let out = [];
+  const inputs = $$('#button-map input');
+  const vals = {};
+  inputs.forEach((inp) => {
+    const i = +inp.dataset.i, k = inp.dataset.k;
+    (vals[i] = vals[i] || {})[k] = +inp.value & 0xff;
+  });
+  for (let i = 0; i < 8; i++) {
+    const v = vals[i] || { type: 0, code: 0, arg: 0 };
+    const sum = (v.type + v.code + v.arg) & 0xff;
+    const ck = (0x55 - sum) & 0xff;
+    out.push(v.type, v.code, v.arg, ck);
+  }
+  const hexData = out.map((b) => b.toString(16).padStart(2, '0')).join('');
+  const res = await window.attackshark.writeFlash(0x0c, hexData);
+  if (res.ok) {
+    config = res.config;
+    renderButtons();
+    flashMsg('#buttons-msg', 'Button map written + verified');
+  } else {
+    flashMsg('#buttons-msg', 'Write failed: ' + (res.error || ''), false);
+  }
+});
+
+// --- DPI ----------------------------------------------------------------------
+function renderDpi() {
+  if (!config) return;
+  config.dpiStages.forEach((v, i) => {
+    const el = $('#dpi-' + i);
+    if (el) el.value = v;
+  });
+}
+
+$('#btn-dpi-apply').addEventListener('click', async () => {
+  // Four 4-byte LE stages @ 0xC3, each followed by a check byte (0x55 - sum).
+  let out = [];
+  for (let i = 0; i < 4; i++) {
+    const v = +$('#dpi-' + i).value & 0xffffffff;
+    const b = [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff];
+    const sum = (b[0] + b[1] + b[2] + b[3]) & 0xff;
+    out.push(...b, (0x55 - sum) & 0xff);
+  }
+  const hexData = out.map((b) => b.toString(16).padStart(2, '0')).join('');
+  const res = await window.attackshark.writeFlash(0xc3, hexData);
+  if (res.ok) {
+    config = res.config;
+    renderDpi();
+    flashMsg('#dpi-msg', 'DPI stages written + verified');
+  } else {
+    flashMsg('#dpi-msg', 'Write failed: ' + (res.error || ''), false);
+  }
+});
+
+// --- macros -------------------------------------------------------------------
+function renderMacros() {
+  const wrap = $('#macro-list');
+  wrap.innerHTML = '';
+  for (let i = 0; i < 16; i++) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = `
+      <h3>Macro ${i + 1}</h3>
+      <p class="muted">flash 0x${(0x300 + i * 0x180).toString(16)}</p>
+      <textarea data-m="${i}" rows="4" placeholder="hex bytes (space-separated)"></textarea>`;
+    wrap.appendChild(card);
+  }
+}
+
+$('#btn-macro-apply').addEventListener('click', async () => {
+  const areas = $$('#macro-list textarea');
+  let any = false;
+  for (const ta of areas) {
+    const i = +ta.dataset.m;
+    const txt = ta.value.trim();
+    if (!txt) continue;
+    const bytes = txt.split(/[\s,]+/).filter(Boolean).map((h) => parseInt(h, 16) & 0xff);
+    if (!bytes.length) continue;
+    const addr = 0x300 + i * 0x180;
+    // write in 10-byte chunks
+    for (let j = 0; j < bytes.length; j += 10) {
+      const chunk = bytes.slice(j, j + 10);
+      const hexData = chunk.map((b) => b.toString(16).padStart(2, '0')).join('');
+      const res = await window.attackshark.writeFlash(addr + j, hexData);
+      if (!res.ok) {
+        flashMsg('#macro-msg', 'Write failed at macro ' + (i + 1), false);
+        return;
+      }
+    }
+    any = true;
+  }
+  if (any) {
+    config = (await window.attackshark.status()).config;
+    flashMsg('#macro-msg', 'Macros written');
+  } else {
+    flashMsg('#macro-msg', 'Nothing to write');
+  }
+});
+
+// --- lighting ------------------------------------------------------------------
+function renderLighting() {
+  if (!config) return;
+  $('#ledbar').value = config.ledBar.map((b) => b.toString(16).padStart(2, '0')).join(' ');
+}
+
+$('#btn-light-apply').addEventListener('click', async () => {
+  const barTxt = $('#ledbar').value.trim().split(/[\s,]+/).filter(Boolean);
+  const bar = barTxt.map((h) => parseInt(h, 16) & 0xff);
+  if (bar.length !== 6) {
+    flashMsg('#light-msg', 'LED bar must be 6 bytes', false);
+    return;
+  }
+  // 6 bytes + check byte @ 0xA0
+  const sum = bar.reduce((a, b) => a + b, 0) & 0xff;
+  const region = [...bar, (0x55 - sum) & 0xff];
+  const hexData = region.map((b) => b.toString(16).padStart(2, '0')).join('');
+  const res = await window.attackshark.writeFlash(0xa0, hexData);
+  if (res.ok) {
+    config = res.config;
+    renderLighting();
+    flashMsg('#light-msg', 'LED bar written');
+  } else {
+    flashMsg('#light-msg', 'Write failed', false);
+  }
+});
+
+// --- raw flash ------------------------------------------------------------------
+let lastReadHex = null; // pure hex of the last raw read, for write-back
+
+$('#btn-raw-read').addEventListener('click', async () => {
+  const addr = parseInt($('#raw-addr').value, 16) || 0;
+  const len = parseInt($('#raw-len').value, 16) || 0xd8;
+  const res = await window.attackshark.readFlash(addr, len);
+  if (res.ok) {
+    lastReadHex = res.data;
+    const bytes = res.data.match(/../g);
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 16) {
+      const row = bytes.slice(i, i + 16);
+      out += (addr + i).toString(16).padStart(4, '0') + ':  ' + row.join(' ').padEnd(48) +
+        ' ' + row.map((h) => (parseInt(h, 16) >= 32 && parseInt(h, 16) < 127 ? String.fromCharCode(parseInt(h, 16)) : '.')).join('') + '\n';
+    }
+    $('#raw-out').value = out;
+    flashMsg('#raw-msg', `Read ${bytes.length} bytes @ 0x${addr.toString(16)}`);
+  } else {
+    flashMsg('#raw-msg', 'Read failed', false);
+  }
+});
+
+$('#btn-raw-write').addEventListener('click', async () => {
+  if (!confirm('Write the hex above to the device flash? This changes the mouse config.')) return;
+  const addr = parseInt($('#raw-addr').value, 16) || 0;
+  if (!lastReadHex) {
+    flashMsg('#raw-msg', 'Read the region first, then edit the hex and write', false);
+    return;
+  }
+  // Write back exactly what was read (edit the textarea, then hex-encode it).
+  // The textarea shows a formatted dump; we re-extract only the hex columns
+  // (2-hex-char groups separated by 2+ spaces), ignoring the ASCII column.
+  const lines = $('#raw-out').value.split('\n').filter((l) => l.trim());
+  const hexBytes = [];
+  for (const line of lines) {
+    const m = line.match(/^([0-9a-f]{4}):\s{2}((?:[0-9a-f]{2} )+)/i);
+    if (m) {
+      hexBytes.push(...m[2].trim().split(/\s+/));
+    }
+  }
+  if (!hexBytes.length) {
+    flashMsg('#raw-msg', 'No hex data to write', false);
+    return;
+  }
+  const res = await window.attackshark.writeFlash(addr, hexBytes.join(''));
+  if (res.ok) {
+    config = res.config;
+    flashMsg('#raw-msg', 'Wrote ' + hexBytes.length + ' bytes');
+  } else {
+    flashMsg('#raw-msg', 'Write failed', false);
+  }
+});
+
+// --- profile / reset --------------------------------------------------------------
+$('#btn-profile').addEventListener('click', async () => {
+  const idx = +$('#profile-select').value;
+  const res = await window.attackshark.setProfile(idx);
+  if (res.ok) {
+    config = res.config;
+    flashMsg('#buttons-msg', '');
+    await refresh();
+  }
+});
+
+$('#btn-reset').addEventListener('click', async () => {
+  if (!confirm('Factory reset the mouse? This clears the on-device config.')) return;
+  const res = await window.attackshark.factoryReset();
+  if (res.ok) {
+    config = res.config;
+    await refresh();
+  }
+});
+
+// --- refresh ----------------------------------------------------------------------
+async function refresh() {
+  const s = await window.attackshark.status();
+  if (s.connected) {
+    config = s.config;
+    renderStatus(s);
+    renderButtons();
+    renderDpi();
+    renderLighting();
+  }
+}
+
+async function init() {
+  const meta = await window.attackshark.meta();
+  $('#meta-line').textContent =
+    `VID ${meta.vid} · PIDs ${meta.pids.USB.map((p) => '0x' + p.toString(16)).join(',')} · ` +
+    (meta.mock ? 'MOCK MODE' : 'hardware mode');
+  setConnected(false);
+  renderMacros();
+}
+
+init();

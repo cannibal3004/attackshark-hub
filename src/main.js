@@ -1,0 +1,143 @@
+/**
+ * Attack Shark Mouse Hub — Electron main process.
+ * ================================================
+ * Creates the window and exposes the device layer over IPC. The renderer
+ * never touches node-hid directly; it calls ipcRenderer.invoke('as:*') and
+ * this bridge forwards to the ConnectionManager.
+ *
+ * Run with a real device:   npm start
+ * Run in demo/mock mode:    npm run start:mock   (or ATTACKSHARK_MOCK=1)
+ */
+
+'use strict';
+
+const { app, BrowserWindow, ipcMain } = require('electron');
+const path = require('path');
+const { ConnectionManager } = require('./device');
+const { VID, PIDS, INTERFACE_ID } = require('./protocol');
+
+const USE_MOCK = process.env.ATTACKSHARK_MOCK === '1' || process.argv.includes('--mock');
+
+let manager = null;
+let win = null;
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1000,
+    height: 720,
+    minWidth: 800,
+    minHeight: 560,
+    title: 'Attack Shark Hub',
+    backgroundColor: '#14161a',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false, // preload needs require() for the bridge
+    },
+  });
+  win.removeMenu();
+  win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  win.on('closed', () => {
+    win = null;
+  });
+}
+
+// --- IPC bridge -------------------------------------------------------------
+ipcMain.handle('as:connect', async (_evt, opts = {}) => {
+  try {
+    if (USE_MOCK || opts.mock) {
+      manager = await ConnectionManager.openMock();
+      return { ok: true, mock: true };
+    }
+    // Try each known PID until one opens.
+    const pids = [...PIDS.USB, ...PIDS.WIRELESS8];
+    let lastErr = null;
+    for (const pid of pids) {
+      try {
+        manager = await ConnectionManager.openHid(VID, pid, INTERFACE_ID);
+        return { ok: true, mock: false, pid: '0x' + pid.toString(16) };
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    return { ok: false, error: lastErr ? lastErr.message : 'no device found' };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+ipcMain.handle('as:disconnect', async () => {
+  if (manager) {
+    try {
+      await manager.close();
+    } catch (e) {
+      /* ignore */
+    }
+    manager = null;
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('as:status', async () => {
+  if (!manager) return { connected: false };
+  const [battery, version, online, config] = await Promise.all([
+    manager.battery(),
+    manager.version(),
+    manager.online(),
+    manager.readConfig(),
+  ]);
+  return { connected: true, battery, version, online, config };
+});
+
+ipcMain.handle('as:readFlash', async (_evt, { addr, length }) => {
+  if (!manager) return { ok: false, error: 'not connected' };
+  const buf = await manager.readFlash(addr, length);
+  return { ok: true, data: buf.toString('hex') };
+});
+
+ipcMain.handle('as:writeFlash', async (_evt, { addr, data }) => {
+  if (!manager) return { ok: false, error: 'not connected' };
+  const ok = await manager.writeFlash(addr, Buffer.from(data, 'hex'));
+  // Re-read config so the UI reflects the change.
+  const config = ok ? await manager.readConfig() : null;
+  return { ok, config };
+});
+
+ipcMain.handle('as:setProfile', async (_evt, index) => {
+  if (!manager) return { ok: false, error: 'not connected' };
+  const ok = await manager.setProfile(index);
+  const config = ok ? await manager.readConfig() : null;
+  return { ok, config };
+});
+
+ipcMain.handle('as:factoryReset', async () => {
+  if (!manager) return { ok: false, error: 'not connected' };
+  await manager.factoryReset();
+  return { ok: true, config: manager.config };
+});
+
+ipcMain.handle('as:meta', async () => ({
+  mock: USE_MOCK,
+  vid: '0x' + VID.toString(16),
+  pids: PIDS,
+}));
+
+// --- app lifecycle ----------------------------------------------------------
+app.whenReady().then(() => {
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', async () => {
+  if (manager) {
+    try {
+      await manager.close();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  if (process.platform !== 'darwin') app.quit();
+});

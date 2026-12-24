@@ -1,0 +1,22 @@
+{
+  "name": "attackshark-hub",
+  "version": "0.1.0",
+  "description": "Open ATTACK SHARK mouse configurator — reverse-engineered protocol, Electron, Windows + Linux",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "start:mock": "cross-env ATTACKSHARK_MOCK=1 electron .",
+    "test": "node test/run-tests.js",
+    "rebuild": "electron-rebuild -f -w node-hid"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "cross-env": "^7.0.3",
+    "electron": "^33.0.0",
+    "electron-rebuild": "^3.2.9"
+  },
+  "optionalDependencies": {
+    "node-hid": "^3.0.0"
+  },
+  "dependencies": {}
+}

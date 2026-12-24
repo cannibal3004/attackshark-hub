@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>Attack Shark Hub</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">🦈</span>
+      <div>
+        <h1>Attack Shark Hub</h1>
+        <p class="sub">Open configurator · reverse-engineered protocol</p>
+      </div>
+    </div>
+    <div class="conn">
+      <span id="status-dot" class="dot off"></span>
+      <span id="status-text">Disconnected</span>
+      <button id="btn-connect">Connect</button>
+      <button id="btn-mock" title="Run against the built-in simulator">Demo</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="status">Status</button>
+    <button class="tab" data-tab="buttons">Buttons</button>
+    <button class="tab" data-tab="dpi">DPI</button>
+    <button class="tab" data-tab="macros">Macros</button>
+    <button class="tab" data-tab="lighting">Lighting</button>
+    <button class="tab" data-tab="raw">Raw flash</button>
+  </nav>
+
+  <main>
+    <!-- STATUS -->
+    <section id="tab-status" class="panel active">
+      <div class="cards">
+        <div class="card">
+          <h3>Battery</h3>
+          <div class="battery">
+            <div class="battery-shell"><div id="battery-fill" class="battery-fill"></div></div>
+            <span id="battery-text">—</span>
+          </div>
+          <p id="battery-detail" class="muted"></p>
+        </div>
+        <div class="card">
+          <h3>Firmware</h3>
+          <div class="big" id="fw-text">—</div>
+          <p class="muted">major.minor</p>
+        </div>
+        <div class="card">
+          <h3>Profile</h3>
+          <select id="profile-select"></select>
+          <button id="btn-profile" class="primary">Apply profile</button>
+        </div>
+        <div class="card danger">
+          <h3>Factory reset</h3>
+          <p class="muted">Clears the on-device config and reloads defaults.</p>
+          <button id="btn-reset">Reset to defaults</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- BUTTONS -->
+    <section id="tab-buttons" class="panel">
+      <p class="muted">
+        Each button maps to an action. <b>Type</b> selects the action class,
+        <b>Code</b> the key/macro number, <b>Arg</b> a parameter.
+        Changes are written to flash with a verify pass — there is no separate
+        "save"; writing the flash <i>is</i> the save.
+      </p>
+      <div id="button-map" class="grid"></div>
+      <div class="row">
+        <button id="btn-buttons-apply" class="primary">Write button map to device</button>
+        <span id="buttons-msg" class="muted"></span>
+      </div>
+    </section>
+
+    <!-- DPI -->
+    <section id="tab-dpi" class="panel">
+      <p class="muted">Four DPI stages stored in flash at 0xC3/0xC8/0xCD/0xD2.</p>
+      <div class="grid dpi-grid">
+        <div class="field"><label>Stage 1</label><input type="number" id="dpi-0" min="50" max="26000" step="50" /></div>
+        <div class="field"><label>Stage 2</label><input type="number" id="dpi-1" min="50" max="26000" step="50" /></div>
+        <div class="field"><label>Stage 3</label><input type="number" id="dpi-2" min="50" max="26000" step="50" /></div>
+        <div class="field"><label>Stage 4</label><input type="number" id="dpi-3" min="50" max="26000" step="50" /></div>
+      </div>
+      <div class="row">
+        <button id="btn-dpi-apply" class="primary">Write DPI stages</button>
+        <span id="dpi-msg" class="muted"></span>
+      </div>
+    </section>
+
+    <!-- MACROS -->
+    <section id="tab-macros" class="panel">
+      <p class="muted">
+        Macro editor (flash at 0x300, 16 slots × 0x180 bytes). Key events are
+        5 bytes: {modifier|press, scan_lo, scan_hi, delay_hi, delay_lo}.
+        This is a starting point — the exact scan/delay split is inferred and
+        should be confirmed on hardware.
+      </p>
+      <div id="macro-list" class="grid"></div>
+      <div class="row">
+        <button id="btn-macro-apply" class="primary">Write macros</button>
+        <span id="macro-msg" class="muted"></span>
+      </div>
+    </section>
+
+    <!-- LIGHTING -->
+    <section id="tab-lighting" class="panel">
+      <p class="muted">LED bar (flash at 0xA0) and DPI LED (flash at 0x4C).</p>
+      <div class="grid">
+        <div class="field"><label>LED bar (6 bytes, hex)</label><input type="text" id="ledbar" /></div>
+        <div class="field"><label>DPI LED mode</label><input type="number" id="dpi-led" min="0" max="255" /></div>
+      </div>
+      <div class="row">
+        <button id="btn-light-apply" class="primary">Write lighting</button>
+        <span id="light-msg" class="muted"></span>
+      </div>
+    </section>
+
+    <!-- RAW -->
+    <section id="tab-raw" class="panel">
+      <p class="muted">Direct flash access — for verification and advanced use.</p>
+      <div class="row">
+        <div class="field"><label>Address (hex)</label><input type="text" id="raw-addr" value="0" /></div>
+        <div class="field"><label>Length (hex)</label><input type="text" id="raw-len" value="d8" /></div>
+        <button id="btn-raw-read">Read</button>
+      </div>
+      <textarea id="raw-out" rows="14" spellcheck="false" placeholder="hex dump appears here"></textarea>
+      <div class="row">
+        <button id="btn-raw-write" class="danger-btn">Write hex above to address</button>
+        <span id="raw-msg" class="muted"></span>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span id="meta-line" class="muted"></span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

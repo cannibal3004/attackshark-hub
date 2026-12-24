@@ -1,0 +1,18 @@
+/**
+ * Attack Shark Mouse Hub — preload bridge.
+ * Exposes a minimal, promise-based API to the renderer over contextBridge.
+ */
+'use strict';
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('attackshark', {
+  connect: (opts) => ipcRenderer.invoke('as:connect', opts),
+  disconnect: () => ipcRenderer.invoke('as:disconnect'),
+  status: () => ipcRenderer.invoke('as:status'),
+  readFlash: (addr, length) => ipcRenderer.invoke('as:readFlash', { addr, length }),
+  writeFlash: (addr, hexData) => ipcRenderer.invoke('as:writeFlash', { addr, data: hexData }),
+  setProfile: (index) => ipcRenderer.invoke('as:setProfile', index),
+  factoryReset: () => ipcRenderer.invoke('as:factoryReset'),
+  meta: () => ipcRenderer.invoke('as:meta'),
+});
