@@ -89,7 +89,14 @@ async function tryConnectHardware() {
     try {
       const mgr = await ConnectionManager.openHid(VID, pid, { probe: true });
       attachBusLogging(mgr);
+      manager = mgr; // BUGFIX: previously returned without binding — the
+      // renderer saw "connected" but main kept manager=null, so every later
+      // as:status / as:readFlash hit the !manager guard and did nothing.
       const d = mgr.deviceInfo || {};
+      dlog('ipc', 'bound manager to', {
+        pid: '0x' + pid.toString(16),
+        interface: mgr.deviceInfo && mgr.deviceInfo.path ? mgr.deviceInfo.path.slice(-30) : '?',
+      });
       return {
         ok: true,
         mock: false,
