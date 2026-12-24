@@ -14,7 +14,6 @@
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const { ConnectionManager } = require('./device');
-const { VID, PIDS } = require('./protocol');
 
 const USE_MOCK = process.env.ATTACKSHARK_MOCK === '1' || process.argv.includes('--mock');
 
@@ -44,31 +43,65 @@ function createWindow() {
 }
 
 // --- IPC bridge -------------------------------------------------------------
+/**
+ * Probe every candidate (VID, PID) pair; prefer the one that ANSWERS the
+ * protocol, but keep the last one that merely opened as a fallback (some
+ * firmwares are silent on the probe read yet work for real commands).
+ */
+async function tryConnectHardware() {
+  const { ConnectionManager } = require('./device');
+  const { VID, PIDS } = require('./protocol');
+  const pids = [...PIDS.USB, ...PIDS.WIRELESS8];
+  const errors = [];
+  let fallback = null; // last manager that opened but didn't answer
+  for (const pid of pids) {
+    try {
+      const mgr = await ConnectionManager.openHid(VID, pid, { probe: true });
+      const d = mgr.deviceInfo || {};
+      return {
+        ok: true,
+        mock: false,
+        pid: '0x' + pid.toString(16),
+        product: d.product || '(unknown product)',
+        probed: true,
+      };
+    } catch (e) {
+      if (e && e.opened && e.manager) {
+        // Opened but no protocol answer — remember as fallback, keep trying.
+        if (fallback) {
+          try {
+            await fallback.close();
+          } catch (_) {
+            /* ignore */
+          }
+        }
+        fallback = e.manager;
+      }
+      errors.push(e.message);
+    }
+  }
+  if (fallback) {
+    manager = fallback;
+    return {
+      ok: true,
+      mock: false,
+      pid: '0x' + (fallback.deviceInfo || {}).productId || 'unknown',
+      product: (fallback.deviceInfo || {}).product || '(unknown product)',
+      probed: false,
+      warning: 'interface opened but did not answer the probe read; ' +
+        'commands may still work — try Status.',
+    };
+  }
+  return { ok: false, error: errors.join('\n') };
+}
+
 ipcMain.handle('as:connect', async (_evt, opts = {}) => {
   try {
     if (USE_MOCK || opts.mock) {
       manager = await ConnectionManager.openMock();
       return { ok: true, mock: true };
     }
-    // Try each known PID until one opens.
-    const pids = [...PIDS.USB, ...PIDS.WIRELESS8];
-    const errors = [];
-    for (const pid of pids) {
-      try {
-        manager = await ConnectionManager.openHid(VID, pid);
-        const d = manager.deviceInfo || {};
-        return {
-          ok: true,
-          mock: false,
-          pid: '0x' + pid.toString(16),
-          product: d.product || '(unknown product)',
-          path: d.path || '',
-        };
-      } catch (e) {
-        errors.push(e.message);
-      }
-    }
-    return { ok: false, error: errors.join('\n') || 'no device found' };
+    return await tryConnectHardware();
   } catch (e) {
     return { ok: false, error: e.message };
   }

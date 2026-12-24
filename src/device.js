@@ -207,7 +207,10 @@ class HidDevice {
 
   /**
    * Open + probe. Returns the device info of the interface that speaks the
-   * protocol. Throws with a descriptive message otherwise.
+   * protocol. Throws with a descriptive message otherwise; if at least one
+   * interface OPENED but none answered, the thrown error carries
+   * `opened: true` and `manager` (a ConnectionManager over the last opened
+   * interface) so the caller can offer a fallback connection.
    */
   async open({ probe = true } = {}) {
     // Lazy-require so the app runs without node-hid installed (mock mode).
@@ -228,6 +231,7 @@ class HidDevice {
     }
 
     const errors = [];
+    let openedManager = null;
     for (const info of candidates) {
       let dev = null;
       try {
@@ -242,18 +246,36 @@ class HidDevice {
       const resp = await this._probe();
       if (resp) return info;
       errors.push(`${info.path}: no protocol response`);
-      try {
-        dev.close();
-      } catch (e) {
-        /* ignore */
+      // Remember this interface as a fallback (it opened; maybe the firmware
+      // just doesn't answer the probe command). Wrap in a ConnectionManager
+      // over a FRESH HidDevice bound to the same handle (the probe loop's
+      // `this` device gets reused/closed, so give the manager its own owner).
+      if (!openedManager) {
+        const owner = new HidDevice(this.vid, this.pid);
+        owner.device = dev;
+        owner.info = info;
+        openedManager = new ConnectionManager(owner);
+        openedManager.deviceInfo = info;
+        // Detach from the probe loop so it can continue/close cleanly.
+        this.device = null;
+      } else {
+        try {
+          dev.close();
+        } catch (e) {
+          /* ignore */
+        }
       }
-      this.device = null;
     }
-    throw new Error(
+    const err = new Error(
       `Found ${candidates.length} interface(s) for VID 0x${this.vid.toString(16)} ` +
         `PID 0x${this.pid.toString(16)} but none answered the protocol:\n` +
         errors.map((e) => '  - ' + e).join('\n')
     );
+    if (openedManager) {
+      err.opened = true;
+      err.manager = openedManager;
+    }
+    throw err;
   }
 
   /** One probe exchange; resolves to a valid response frame or null. */
@@ -358,9 +380,9 @@ class ConnectionManager {
     return mgr;
   }
 
-  static async openHid(vid, pid) {
+  static async openHid(vid, pid, opts = {}) {
     const hid = new HidDevice(vid, pid);
-    const info = await hid.open();
+    const info = await hid.open(opts);
     const mgr = new ConnectionManager(hid);
     mgr.deviceInfo = info;
     await mgr.open();

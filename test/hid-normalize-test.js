@@ -129,9 +129,10 @@ test('signed 16-bit values map to the expected unsigned IDs', () => {
 console.log('\n== HidDevice discovery with signed IDs ==');
 (async () => {
   // Device presents SIGNED ids, exactly like node-hid on Windows.
+  // VID 0x3554 (the vendor Config.ini string "3554" used verbatim as hex).
   fakeState.devices = [
     {
-      vendorId: 3554, // 0x0de2 — positive, unaffected
+      vendorId: 0x3554,
       productId: -2793, // 0xf517 as signed
       product: 'ATTACK SHARK X3',
       path: '\\\\?\\hid#fake1',
@@ -152,7 +153,7 @@ console.log('\n== HidDevice discovery with signed IDs ==');
   };
 
   await atest('finds device whose PID arrives signed (-2793 == 0xf517)', async () => {
-    const dev = new HidDevice(0x0de2, 0xf517);
+    const dev = new HidDevice(proto.VID, 0xf517);
     const info = await dev.open();
     assert.strictEqual(info.product, 'ATTACK SHARK X3');
     await dev.close();
@@ -160,8 +161,8 @@ console.log('\n== HidDevice discovery with signed IDs ==');
 
   await atest('probe selects the answering interface, skips silent ones', async () => {
     fakeState.devices = [
-      { vendorId: 3554, productId: -2793, product: 'silent collection', path: '\\\\?\\hid#silent' },
-      { vendorId: 3554, productId: -2793, product: 'protocol collection', path: '\\\\?\\hid#proto' },
+      { vendorId: 0x3554, productId: -2793, product: 'silent collection', path: '\\\\?\\hid#silent' },
+      { vendorId: 0x3554, productId: -2793, product: 'protocol collection', path: '\\\\?\\hid#proto' },
     ];
     fakeState.responders = {
       '\\\\?\\hid#proto': (frame) => {
@@ -174,7 +175,7 @@ console.log('\n== HidDevice discovery with signed IDs ==');
         return resp;
       },
     };
-    const dev = new HidDevice(0x0de2, 0xf517);
+    const dev = new HidDevice(proto.VID, 0xf517);
     const info = await dev.open();
     assert.strictEqual(info.path, '\\\\?\\hid#proto');
     await dev.close();
@@ -185,7 +186,7 @@ console.log('\n== HidDevice discovery with signed IDs ==');
       { vendorId: 1234, productId: 5678, product: 'some other mouse', path: '\\\\?\\hid#other' },
     ];
     fakeState.responders = {};
-    const dev = new HidDevice(0x0de2, 0xf517);
+    const dev = new HidDevice(proto.VID, 0xf517);
     let err = null;
     try {
       await dev.open();
@@ -194,12 +195,12 @@ console.log('\n== HidDevice discovery with signed IDs ==');
     }
     assert.ok(err, 'should throw');
     assert.ok(/0x4d2:0x162e/.test(err.message), 'error should list seen devices, got: ' + err.message);
-    assert.ok(/VID 0xde2 PID 0xf517/.test(err.message), 'error should name the wanted VID/PID');
+    assert.ok(/VID 0x3554 PID 0xf517/.test(err.message), 'error should name the wanted VID/PID');
   });
 
   await atest('ConnectionManager.openHid works end-to-end with signed IDs', async () => {
     fakeState.devices = [
-      { vendorId: 3554, productId: -2793, product: 'ATTACK SHARK X3', path: '\\\\?\\hid#e2e' },
+      { vendorId: 0x3554, productId: -2793, product: 'ATTACK SHARK X3', path: '\\\\?\\hid#e2e' },
     ];
     fakeState.responders = {
       '\\\\?\\hid#e2e': (frame) => {
@@ -216,11 +217,32 @@ console.log('\n== HidDevice discovery with signed IDs ==');
         return resp;
       },
     };
-    const mgr = await ConnectionManager.openHid(0x0de2, 0xf517);
+    const mgr = await ConnectionManager.openHid(proto.VID, 0xf517);
     const b = await mgr.battery();
     assert.strictEqual(b.percent, 77);
     assert.strictEqual(b.mv, 0x0f4c);
     await mgr.close();
+  });
+
+  await atest('opened-but-silent interface is offered as fallback (err.opened)', async () => {
+    fakeState.devices = [
+      { vendorId: 0x3554, productId: -2793, product: 'silent collection', path: '\\\\?\\hid#silent2' },
+    ];
+    fakeState.responders = {}; // nobody answers
+    let err = null;
+    try {
+      await ConnectionManager.openHid(proto.VID, 0xf517);
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, 'should throw');
+    assert.strictEqual(err.opened, true, 'error should carry opened=true');
+    assert.ok(err.manager, 'error should carry a fallback manager');
+    await err.manager.close();
+  });
+
+  await atest('VID is 0x3554 (hex string from Config.ini), not 0x0DE2', async () => {
+    assert.strictEqual(proto.VID, 0x3554);
   });
 
   console.log(`\n${passed} passed, ${failed} failed\n`);

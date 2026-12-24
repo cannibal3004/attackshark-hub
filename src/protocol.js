@@ -215,7 +215,14 @@ function parseConfig(blob) {
 }
 
 // --- device helpers --------------------------------------------------------
-const VID = 0x0de2; // 3554 decimal, from usersetting/Config.ini
+// --- device identity --------------------------------------------------------
+// IMPORTANT: the vendor Config.ini stores VID as the string "3554" and the hub
+// formats the Windows HID path with it VERBATIM (vid_%ls&pid_%ls...), so the
+// VID is the hex value 0x3554 — NOT decimal 3554 (0x0DE2, a Session-1
+// misreading that made device discovery fail on real hardware). The PIDs are
+// likewise hex strings (FB43, F517, ...). Confirmed on a real dongle:
+// it enumerates at 0x3554:0xf517.
+const VID = 0x3554;
 const PIDS = {
   USB: [0xfb43, 0xf516, 0xf515],
   WIRELESS8: [0xfb44, 0xfb35, 0xf517],
