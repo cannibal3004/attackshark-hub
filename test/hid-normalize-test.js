@@ -154,7 +154,7 @@ console.log('\n== HidDevice discovery with signed IDs ==');
 
   await atest('finds device whose PID arrives signed (-2793 == 0xf517)', async () => {
     const dev = new HidDevice(proto.VID, 0xf517);
-    const info = await dev.open();
+    const { info } = await dev.open();
     assert.strictEqual(info.product, 'ATTACK SHARK X3');
     await dev.close();
   });
@@ -176,7 +176,7 @@ console.log('\n== HidDevice discovery with signed IDs ==');
       },
     };
     const dev = new HidDevice(proto.VID, 0xf517);
-    const info = await dev.open();
+    const { info } = await dev.open();
     assert.strictEqual(info.path, '\\\\?\\hid#proto');
     await dev.close();
   });

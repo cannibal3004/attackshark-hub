@@ -184,18 +184,17 @@ function normalizeId(v) {
 }
 
 /**
- * Real device over node-hid. The vendor hub opens the device with
- * GENERIC_READ|GENERIC_WRITE and does overlapped ReadFile on the input
- * handle + synchronous WriteFile on the same handle — i.e. one handle,
- * input-report writes and input reports back. node-hid's `write()` (without
- * a report-id prefix) maps to that path; `writeReport()` prepends a report
- * id which the device may or may not expect, so we try `write()` first.
+ * Real device over node-hid.
  *
- * The mouse and the dongle can present MULTIPLE HID interfaces under the
- * same VID/PID (mouse collection + possibly a consumer-control collection).
- * We enumerate every matching interface and PROBE each with a harmless
- * read until one answers with a valid protocol frame. That also covers the
- * "only the receiver plugged in" case, where the dongle is the device.
+ * HARDWARE FACT (confirmed on a real ATTACK SHARK X11 Ultra, 2026-12-24):
+ * the device exposes MANY HID interfaces under one VID/PID (e.g. the mouse
+ * enumerates as F517 across MI_00/01/02 and Col01..Col08) but ONLY ONE
+ * collection actually speaks the config protocol — on that unit it was
+ * `MI_01&Col05`. Every other collection is silent. So we must probe EVERY
+ * interface and keep the one that ANSWERS, not just open the first.
+ *
+ * node-hid returns VID/PID as SIGNED 16-bit ints on Windows (0xf517 ->
+ * -2793), so normalise before comparing.
  */
 class HidDevice {
   constructor(vid, pid) {
@@ -206,14 +205,12 @@ class HidDevice {
   }
 
   /**
-   * Open + probe. Returns the device info of the interface that speaks the
-   * protocol. Throws with a descriptive message otherwise; if at least one
-   * interface OPENED but none answered, the thrown error carries
-   * `opened: true` and `manager` (a ConnectionManager over the last opened
-   * interface) so the caller can offer a fallback connection.
+   * Open + probe EVERY matching interface; resolve to the one that answers
+   * the protocol. Returns { info, manager }. If none answer but at least one
+   * opened, throws an error carrying `opened:true` + `manager` (silent
+   * fallback). If none even open, throws a descriptive error.
    */
   async open({ probe = true } = {}) {
-    // Lazy-require so the app runs without node-hid installed (mock mode).
     const HID = require('node-hid');
     const all = HID.devices();
     const candidates = all.filter(
@@ -230,34 +227,45 @@ class HidDevice {
       );
     }
 
+    if (!probe) {
+      // Caller wants the first interface without probing.
+      const info = candidates[0];
+      const dev = new HID.HID(info.path);
+      this.device = dev;
+      this.info = info;
+      const mgr = new ConnectionManager(this);
+      mgr.deviceInfo = info;
+      return { info, manager: mgr };
+    }
+
     const errors = [];
-    let openedManager = null;
+    let silentManager = null; // opened-but-silent fallback
     for (const info of candidates) {
       let dev = null;
       try {
         dev = new HID.HID(info.path);
       } catch (e) {
-        errors.push(`${info.path}: open failed (${e.message})`);
+        errors.push(`${colLabel(info)}: open failed (${e.message})`);
         continue;
       }
-      this.device = dev;
-      this.info = info;
-      if (!probe) return info; // caller accepts the first candidate
-      const resp = await this._probe();
-      if (resp) return info;
-      errors.push(`${info.path}: no protocol response`);
-      // Remember this interface as a fallback (it opened; maybe the firmware
-      // just doesn't answer the probe command). Wrap in a ConnectionManager
-      // over a FRESH HidDevice bound to the same handle (the probe loop's
-      // `this` device gets reused/closed, so give the manager its own owner).
-      if (!openedManager) {
+      // Probe this interface.
+      const resp = await probeInterface(dev, this._probeFrame());
+      if (resp) {
+        // ANSWERING interface — this is the one. Bind it and return.
+        this.device = dev;
+        this.info = info;
+        const mgr = new ConnectionManager(this);
+        mgr.deviceInfo = info;
+        return { info, manager: mgr };
+      }
+      // Silent: keep the first as a fallback, close the rest.
+      errors.push(`${colLabel(info)}: no protocol response`);
+      if (!silentManager) {
         const owner = new HidDevice(this.vid, this.pid);
         owner.device = dev;
         owner.info = info;
-        openedManager = new ConnectionManager(owner);
-        openedManager.deviceInfo = info;
-        // Detach from the probe loop so it can continue/close cleanly.
-        this.device = null;
+        silentManager = new ConnectionManager(owner);
+        silentManager.deviceInfo = info;
       } else {
         try {
           dev.close();
@@ -266,84 +274,26 @@ class HidDevice {
         }
       }
     }
+
     const err = new Error(
-      `Found ${candidates.length} interface(s) for VID 0x${this.vid.toString(16)} ` +
-        `PID 0x${this.pid.toString(16)} but none answered the protocol:\n` +
+      `Probed ${candidates.length} interface(s) for VID 0x${this.vid.toString(16)} ` +
+        `PID 0x${this.pid.toString(16)}; none answered the protocol:\n` +
         errors.map((e) => '  - ' + e).join('\n')
     );
-    if (openedManager) {
+    if (silentManager) {
       err.opened = true;
-      err.manager = openedManager;
+      err.manager = silentManager;
     }
     throw err;
   }
 
-  /** One probe exchange; resolves to a valid response frame or null. */
-  _probe(timeoutMs = 400) {
-    const frame = buildSimpleCommand(CMD.READ_ONLINE);
-    return this._exchange(frame, timeoutMs);
-  }
-
-  /**
-   * Write a frame and wait for a valid 17-byte response (or timeout).
-   * Response arrives on the input-report stream ('data' event). We also try
-   * a feature-report read as a secondary path, since the vendor DLL uses a
-   * feature handle for some operations.
-   */
-  _exchange(frame, timeoutMs = 500) {
-    if (!this.device) throw new Error('device not open');
-    return new Promise((resolve) => {
-      let settled = false;
-      const done = (v) => {
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          try {
-            this.device.removeListener('data', onData);
-          } catch (e) {
-            /* ignore */
-          }
-          resolve(v);
-        }
-      };
-      const timer = setTimeout(() => done(null), timeoutMs);
-      const onData = (data) => {
-        const buf = Buffer.from(data);
-        // Some platforms prepend the report id; accept 17- or 18-byte reads.
-        const f = buf.length === FRAME_LEN + 1 ? buf.subarray(1) : buf;
-        if (f.length >= FRAME_LEN && parseFrame(f.subarray(0, FRAME_LEN))) {
-          done(f.subarray(0, FRAME_LEN));
-        }
-      };
-      try {
-        this.device.on('data', onData);
-        // Prefer the plain write path (matches the vendor DLL's WriteFile on
-        // the same handle); feature report is the fallback.
-        try {
-          this.device.write(frame);
-        } catch (e) {
-          this.device.writeFeatureReport(frame);
-        }
-        // Secondary: feature-report read (the vendor DLL's feature handle).
-        setTimeout(() => {
-          if (settled) return;
-          try {
-            const f = Buffer.from(this.device.getFeatureReport(0x08, FRAME_LEN - 1));
-            if (f.length >= FRAME_LEN && parseFrame(f.subarray(0, FRAME_LEN))) {
-              done(f.subarray(0, FRAME_LEN));
-            }
-          } catch (e) {
-            /* not supported on this interface */
-          }
-        }, 80);
-      } catch (e) {
-        done(null);
-      }
-    });
+  /** The probe frame (harmless online read). */
+  _probeFrame() {
+    return buildSimpleCommand(CMD.READ_ONLINE);
   }
 
   async send(frame) {
-    return this._exchange(frame);
+    return exchange(this.device, frame);
   }
 
   async close() {
@@ -356,6 +306,84 @@ class HidDevice {
       this.device = null;
     }
   }
+}
+
+/** Short label for an HID path (MI/Col), for readable logs. */
+function colLabel(info) {
+  const p = info.path || '';
+  const mi = (p.match(/MI_(\d+)/) || [])[1];
+  const col = (p.match(/Col(\d+)/) || [])[1];
+  const parts = [];
+  if (mi !== undefined) parts.push('MI' + mi);
+  if (col !== undefined) parts.push('Col' + col);
+  return parts.length ? parts.join('/') : (info.product || p.slice(0, 40));
+}
+
+/**
+ * Write `frame` to an open HID device and wait for a valid 17-byte response
+ * (or timeout). Accepts 17- or 18-byte input reports (some platforms prepend
+ * the report id). Tries the plain write path first (matches the vendor DLL's
+ * WriteFile on the same handle), then feature-report write as a fallback.
+ */
+function exchange(dev, frame, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        try {
+          dev.removeListener('data', onData);
+        } catch (e) {
+          /* ignore */
+        }
+        resolve(v);
+      }
+    };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    const onData = (data) => {
+      const buf = Buffer.from(data);
+      const f = buf.length === FRAME_LEN + 1 ? buf.subarray(1) : buf;
+      if (f.length >= FRAME_LEN && parseFrame(f.subarray(0, FRAME_LEN))) {
+        done(f.subarray(0, FRAME_LEN));
+      }
+    };
+    try {
+      dev.on('data', onData);
+      try {
+        dev.write(frame);
+      } catch (e) {
+        try {
+          dev.writeReport(frame);
+        } catch (e2) {
+          try {
+            dev.writeFeatureReport(frame);
+          } catch (e3) {
+            done(null);
+          }
+        }
+      }
+      // Secondary: feature-report read (the vendor DLL's feature handle).
+      setTimeout(() => {
+        if (settled) return;
+        try {
+          const f = Buffer.from(dev.getFeatureReport(0x08, FRAME_LEN - 1));
+          if (f.length >= FRAME_LEN && parseFrame(f.subarray(0, FRAME_LEN))) {
+            done(f.subarray(0, FRAME_LEN));
+          }
+        } catch (e) {
+          /* not supported on this interface */
+        }
+      }, 80);
+    } catch (e) {
+      done(null);
+    }
+  });
+}
+
+/** Probe one open device with one frame; resolves to a valid frame or null. */
+function probeInterface(dev, frame, timeoutMs = 400) {
+  return exchange(dev, frame, timeoutMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -382,11 +410,10 @@ class ConnectionManager {
 
   static async openHid(vid, pid, opts = {}) {
     const hid = new HidDevice(vid, pid);
-    const info = await hid.open(opts);
-    const mgr = new ConnectionManager(hid);
-    mgr.deviceInfo = info;
-    await mgr.open();
-    return mgr;
+    const { info, manager } = await hid.open(opts);
+    manager.deviceInfo = info;
+    await manager.open();
+    return manager;
   }
 
   async open() {
