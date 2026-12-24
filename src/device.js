@@ -226,11 +226,13 @@ class HidDevice {
           'Check Device Manager for an unknown device under "Human Interface Devices".'
       );
     }
+    busLog('hid', `found ${candidates.length} interface(s) for VID 0x${this.vid.toString(16)} PID 0x${this.pid.toString(16)}`);
 
     if (!probe) {
       // Caller wants the first interface without probing.
       const info = candidates[0];
       const dev = new HID.HID(info.path);
+      attachErrorListener(dev);
       this.device = dev;
       this.info = info;
       const mgr = new ConnectionManager(this);
@@ -248,10 +250,13 @@ class HidDevice {
         errors.push(`${colLabel(info)}: open failed (${e.message})`);
         continue;
       }
-      // Probe this interface.
-      const resp = await probeInterface(dev, this._probeFrame());
+      attachErrorListener(dev);
+      // Probe this interface with a few candidate reads (the device may be
+      // asleep / slow to answer on the first try, especially on low battery).
+      const resp = await probeInterfaceMulti(dev, this._probeFrames());
       if (resp) {
         // ANSWERING interface — this is the one. Bind it and return.
+        busLog('hid', `PROBE ANSWERED on ${colLabel(info)}: cmd 0x${resp[1].toString(16)}`);
         this.device = dev;
         this.info = info;
         const mgr = new ConnectionManager(this);
@@ -259,6 +264,7 @@ class HidDevice {
         return { info, manager: mgr };
       }
       // Silent: keep the first as a fallback, close the rest.
+      busLog('hid', `probe silent on ${colLabel(info)}`);
       errors.push(`${colLabel(info)}: no protocol response`);
       if (!silentManager) {
         const owner = new HidDevice(this.vid, this.pid);
@@ -287,9 +293,13 @@ class HidDevice {
     throw err;
   }
 
-  /** The probe frame (harmless online read). */
-  _probeFrame() {
-    return buildSimpleCommand(CMD.READ_ONLINE);
+  /** Probe frames to try on each interface (harmless reads). */
+  _probeFrames() {
+    return [
+      buildSimpleCommand(CMD.READ_ONLINE),
+      buildSimpleCommand(CMD.READ_ONLINE_ALT),
+      buildSimpleCommand(CMD.READ_BATTERY),
+    ];
   }
 
   async send(frame) {
@@ -317,6 +327,39 @@ function colLabel(info) {
   if (mi !== undefined) parts.push('MI' + mi);
   if (col !== undefined) parts.push('Col' + col);
   return parts.length ? parts.join('/') : (info.product || p.slice(0, 40));
+}
+
+// --- debug logging ---------------------------------------------------------
+// device.js emits bus-log entries through a listener installed by main.js
+// (see installBusLogListener). Without a listener they go to console only.
+let busLogListener = null;
+function busLog(scope, msg, data) {
+  if (busLogListener) {
+    try {
+      busLogListener(scope, msg, data);
+    } catch (e) {
+      /* listener threw — ignore */
+    }
+  }
+  console.log(`[bus:${scope}] ${msg}`, data === undefined ? '' : data);
+}
+function installBusLogListener(dev, listener) {
+  busLogListener = listener;
+  // Attach an 'error' listener so node-hid read errors (e.g. device unplugged)
+  // don't crash the main process with an uncaught exception. node-hid emits
+  // 'error' on the HID object when its internal read loop fails.
+  if (dev && typeof dev.on === 'function') {
+    dev.on('error', (e) => {
+      busLog('hid-error', 'HID device error: ' + (e && e.message ? e.message : String(e)));
+    });
+  }
+}
+function attachErrorListener(dev) {
+  if (dev && typeof dev.on === 'function') {
+    dev.on('error', (e) => {
+      busLog('hid-error', 'HID device error: ' + (e && e.message ? e.message : String(e)));
+    });
+  }
 }
 
 /**
@@ -350,27 +393,39 @@ function exchange(dev, frame, timeoutMs = 500) {
         resolve(v);
       }
     };
-    const timer = setTimeout(() => done(null), timeoutMs);
+    const timer = setTimeout(() => {
+      busLog('xfer', `TIMEOUT waiting for cmd 0x${wantCmd.toString(16)} response (sent ${frame.toString('hex')})`);
+      done(null);
+    }, timeoutMs);
     const onData = (data) => {
       const buf = Buffer.from(data);
       const f = buf.length === FRAME_LEN + 1 ? buf.subarray(1) : buf;
-      if (f.length < FRAME_LEN) return;
+      if (f.length < FRAME_LEN) {
+        busLog('rx', `short report (${buf.length} bytes): ${buf.toString('hex')}`);
+        return;
+      }
+      const valid = parseFrame(f.subarray(0, FRAME_LEN));
+      const match = f[1] === wantCmd;
+      busLog('rx', `recv ${buf.toString('hex')}  valid=${valid} cmd=0x${f[1].toString(16)} want=0x${wantCmd.toString(16)} match=${match}`);
       // Only accept a VALID frame whose command matches what we asked for.
-      if (!parseFrame(f.subarray(0, FRAME_LEN))) return;
-      if (f[1] !== wantCmd) return; // stale/unsolicited — ignore, keep waiting
+      if (!valid) return;
+      if (!match) return; // stale/unsolicited — ignore, keep waiting
       done(f.subarray(0, FRAME_LEN));
     };
     try {
       dev.on('data', onData);
+      busLog('tx', `send cmd 0x${wantCmd.toString(16)}: ${frame.toString('hex')}`);
       try {
         dev.write(frame);
       } catch (e) {
+        busLog('tx', 'plain write failed (' + e.message + '), trying writeReport');
         try {
           dev.writeReport(frame);
         } catch (e2) {
           try {
             dev.writeFeatureReport(frame);
           } catch (e3) {
+            busLog('tx', 'all write paths failed: ' + e3.message);
             done(null);
           }
         }
@@ -409,6 +464,21 @@ async function drain(dev, frame, timeoutMs = 120) {
 /** Probe one open device with one frame; resolves to a valid frame or null. */
 function probeInterface(dev, frame, timeoutMs = 400) {
   return exchange(dev, frame, timeoutMs);
+}
+
+/**
+ * Probe one open device with SEVERAL candidate frames (each tried up to twice,
+ * since a low-battery wireless mouse may sleep between USB polls and miss the
+ * first request). Resolves to the first valid response, or null.
+ */
+async function probeInterfaceMulti(dev, frames, timeoutMs = 500) {
+  for (let round = 0; round < 2; round++) {
+    for (const frame of frames) {
+      const resp = await exchange(dev, frame, timeoutMs);
+      if (resp) return resp;
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -553,4 +623,4 @@ class ConnectionManager {
   }
 }
 
-module.exports = { MockDevice, HidDevice, ConnectionManager };
+module.exports = { MockDevice, HidDevice, ConnectionManager, installBusLogListener };

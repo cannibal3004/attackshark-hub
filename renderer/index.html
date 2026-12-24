@@ -30,6 +30,7 @@
     <button class="tab" data-tab="macros">Macros</button>
     <button class="tab" data-tab="lighting">Lighting</button>
     <button class="tab" data-tab="raw">Raw flash</button>
+    <button class="tab" data-tab="debug">Debug</button>
   </nav>
 
   <main>
@@ -133,6 +134,21 @@
         <button id="btn-raw-write" class="danger-btn">Write hex above to address</button>
         <span id="raw-msg" class="muted"></span>
       </div>
+    </section>
+    <!-- DEBUG -->
+    <section id="tab-debug" class="panel">
+      <p class="muted">
+        Live transaction log — every command sent and every report received,
+        with hex dumps. This is what to send when something misbehaves.
+        The log is also written to a file in your temp directory.
+      </p>
+      <div class="row">
+        <button id="btn-log-refresh">Refresh log</button>
+        <button id="btn-log-save" class="primary">Save log…</button>
+        <button id="btn-log-clear">Clear view</button>
+        <span id="log-path" class="muted"></span>
+      </div>
+      <textarea id="log-out" rows="24" spellcheck="false" readonly placeholder="connect to the device, then refresh / watch here"></textarea>
     </section>
   </main>
 

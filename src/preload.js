@@ -15,4 +15,8 @@ contextBridge.exposeInMainWorld('attackshark', {
   setProfile: (index) => ipcRenderer.invoke('as:setProfile', index),
   factoryReset: () => ipcRenderer.invoke('as:factoryReset'),
   meta: () => ipcRenderer.invoke('as:meta'),
+  getLog: () => ipcRenderer.invoke('as:log'),
+  onLog: (cb) => {
+    ipcRenderer.on('as:log', (_evt, entry) => cb(entry));
+  },
 });

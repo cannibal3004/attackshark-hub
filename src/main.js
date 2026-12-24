@@ -7,19 +7,45 @@
  *
  * Run with a real device:   npm start
  * Run in demo/mock mode:    npm run start:mock   (or ATTACKSHARK_MOCK=1)
+ *
+ * Debug logging: every device transaction is recorded in `busLog` (surfaced to
+ * the renderer via `as:log`) AND appended to a file in the OS temp dir so it
+ * survives crashes. Press "Save log" in the UI (or open the file) to share it.
  */
 
 'use strict';
 
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
-const { ConnectionManager } = require('./device');
+const fs = require('fs');
+const os = require('os');
+const { ConnectionManager, installBusLogListener } = require('./device');
 const { VID, PIDS } = require('./protocol');
 
 const USE_MOCK = process.env.ATTACKSHARK_MOCK === '1' || process.argv.includes('--mock');
 
 let manager = null;
 let win = null;
+
+// --- debug logging ---------------------------------------------------------
+const LOG_FILE = path.join(os.tmpdir(), 'attackshark-hub-debug.log');
+let logSeq = 0;
+function dlog(scope, msg, data) {
+  const entry = { seq: ++logSeq, t: new Date().toISOString(), scope, msg, data };
+  try {
+    fs.appendFileSync(LOG_FILE, JSON.stringify(entry) + '\n');
+  } catch (e) {
+    /* disk full / permissions — non-fatal */
+  }
+  if (win && !win.isDestroyed()) {
+    try {
+      win.webContents.send('as:log', entry);
+    } catch (e) {
+      /* window closing */
+    }
+  }
+  console.log(`[${scope}] ${msg}`, data === undefined ? '' : data);
+}
 
 function createWindow() {
   win = new BrowserWindow({
@@ -43,11 +69,17 @@ function createWindow() {
   });
 }
 
+// Route device-layer debug logs (device.js emits 'buslog' on the manager)
+// into our logger. Installed once the manager exists.
+function attachBusLogging(mgr) {
+  if (!mgr || !mgr.device || typeof mgr.device.on !== 'function') return;
+  installBusLogListener(mgr.device, (scope, msg, data) => dlog(scope, msg, data));
+}
+
 // --- IPC bridge -------------------------------------------------------------
 /**
  * Probe every candidate (VID, PID) pair; prefer the one that ANSWERS the
- * protocol, but keep the last one that merely opened as a fallback (some
- * firmwares are silent on the probe read yet work for real commands).
+ * protocol, but keep the last one that merely opened as a fallback.
  */
 async function tryConnectHardware() {
   const pids = [...PIDS.USB, ...PIDS.WIRELESS8];
@@ -56,6 +88,7 @@ async function tryConnectHardware() {
   for (const pid of pids) {
     try {
       const mgr = await ConnectionManager.openHid(VID, pid, { probe: true });
+      attachBusLogging(mgr);
       const d = mgr.deviceInfo || {};
       return {
         ok: true,
@@ -66,7 +99,6 @@ async function tryConnectHardware() {
       };
     } catch (e) {
       if (e && e.opened && e.manager) {
-        // Opened but no protocol answer — remember as fallback, keep trying.
         if (fallback) {
           try {
             await fallback.close();
@@ -74,6 +106,7 @@ async function tryConnectHardware() {
             /* ignore */
           }
         }
+        attachBusLogging(e.manager);
         fallback = e.manager;
       }
       errors.push(e.message);
@@ -102,17 +135,23 @@ function normalizePidHex(v) {
 
 ipcMain.handle('as:connect', async (_evt, opts = {}) => {
   try {
+    dlog('ipc', 'as:connect', { mock: USE_MOCK || !!opts.mock });
     if (USE_MOCK || opts.mock) {
       manager = await ConnectionManager.openMock();
+      dlog('ipc', 'connected to mock device');
       return { ok: true, mock: true };
     }
-    return await tryConnectHardware();
+    const res = await tryConnectHardware();
+    dlog('ipc', 'connect result', { ok: res.ok, probed: res.probed, warning: res.warning });
+    return res;
   } catch (e) {
+    dlog('ipc', 'connect threw', { error: e.message, stack: e.stack });
     return { ok: false, error: e.message };
   }
 });
 
 ipcMain.handle('as:disconnect', async () => {
+  dlog('ipc', 'as:disconnect');
   if (manager) {
     try {
       await manager.close();
@@ -126,74 +165,116 @@ ipcMain.handle('as:disconnect', async () => {
 
 ipcMain.handle('as:status', async () => {
   if (!manager) return { connected: false };
+  dlog('ipc', 'as:status (battery + version + config)');
   const results = await Promise.all([
     manager.battery(),
     manager.version(),
-    manager.online(),
     manager.readConfig(),
   ]);
-  const [battery, version, online, config] = results;
-  const allNull = battery === null && version === null && online === null;
-  if (allNull) {
-    return {
-      connected: true,
-      silent: true,
-      error: 'Device opened but did not answer any read command. ' +
-        'Run `npm run diagnose` (device plugged in) and send me the output.',
-      config,
-    };
+  const [battery, version, config] = results;
+  const silent = !battery && !version;
+  if (silent) {
+    dlog('ipc', 'status: device silent (no battery/version/config)');
   }
-  return { connected: true, battery, version, online, config };
+  return {
+    connected: true,
+    silent,
+    battery,
+    version,
+    config,
+    error: silent ? 'device did not answer any read command' : null,
+  };
 });
 
-ipcMain.handle('as:readFlash', async (_evt, { addr, length }) => {
+ipcMain.handle('as:readFlash', async (_evt, { addr, length } = {}) => {
   if (!manager) return { ok: false, error: 'not connected' };
-  const buf = await manager.readFlash(addr, length);
-  return { ok: true, data: buf.toString('hex') };
+  try {
+    dlog('ipc', 'as:readFlash', { addr: '0x' + addr.toString(16), length });
+    const data = await manager.readFlash(addr, length);
+    return { ok: true, data: data.toString('hex') };
+  } catch (e) {
+    dlog('ipc', 'as:readFlash threw', { error: e.message });
+    return { ok: false, error: e.message };
+  }
 });
 
-ipcMain.handle('as:writeFlash', async (_evt, { addr, data }) => {
+ipcMain.handle('as:writeFlash', async (_evt, { addr, data } = {}) => {
   if (!manager) return { ok: false, error: 'not connected' };
-  const ok = await manager.writeFlash(addr, Buffer.from(data, 'hex'));
-  // Re-read config so the UI reflects the change.
-  const config = ok ? await manager.readConfig() : null;
-  return { ok, config };
+  try {
+    dlog('ipc', 'as:writeFlash', { addr: '0x' + addr.toString(16), len: data.length / 2 });
+    const res = await manager.writeFlash(addr, Buffer.from(data, 'hex'));
+    return { ok: res.ok, verified: res.verified, config: res.config, error: res.error };
+  } catch (e) {
+    dlog('ipc', 'as:writeFlash threw', { error: e.message });
+    return { ok: false, error: e.message };
+  }
 });
 
 ipcMain.handle('as:setProfile', async (_evt, index) => {
   if (!manager) return { ok: false, error: 'not connected' };
-  const ok = await manager.setProfile(index);
-  const config = ok ? await manager.readConfig() : null;
-  return { ok, config };
+  try {
+    dlog('ipc', 'as:setProfile', { index });
+    const config = await manager.setProfile(index);
+    return { ok: true, config };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
 });
 
 ipcMain.handle('as:factoryReset', async () => {
   if (!manager) return { ok: false, error: 'not connected' };
-  await manager.factoryReset();
-  return { ok: true, config: manager.config };
+  try {
+    dlog('ipc', 'as:factoryReset');
+    const config = await manager.factoryReset();
+    return { ok: true, config };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
 });
 
-ipcMain.handle('as:meta', async () => ({
-  mock: USE_MOCK,
+ipcMain.handle('as:meta', () => ({
   vid: '0x' + VID.toString(16),
-  pids: PIDS,
+  pids: { USB: PIDS.USB, WIRELESS8: PIDS.WIRELESS8 },
+  mock: USE_MOCK,
 }));
 
-// --- app lifecycle ----------------------------------------------------------
+ipcMain.handle('as:log', () => {
+  // Return the in-memory log buffer so the renderer can show/save it.
+  try {
+    return { ok: true, path: LOG_FILE, text: fs.readFileSync(LOG_FILE, 'utf8') };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+});
+
+ipcMain.handle('as:saveLog', async (_evt, text) => {
+  // The renderer asks main to write the log text to a user-chosen path via a
+  // data URL download is overkill; instead we just echo it back for the UI to
+  // trigger a download, and also confirm the temp file path.
+  return { ok: true, path: LOG_FILE, text };
+});
+
 app.whenReady().then(() => {
+  try {
+    fs.appendFileSync(LOG_FILE, `\n===== session start ${new Date().toISOString()} =====\n`);
+  } catch (e) {
+    /* ignore */
+  }
+  dlog('main', 'app ready', { node: process.versions.node, electron: process.versions.electron });
   createWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
-app.on('window-all-closed', async () => {
-  if (manager) {
-    try {
-      await manager.close();
-    } catch (e) {
-      /* ignore */
-    }
-  }
+app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+
+// Catch-all: log any uncaught exception instead of crashing silently.
+process.on('uncaughtException', (e) => {
+  dlog('fatal', 'uncaughtException', { error: e.message, stack: e.stack });
+});
+process.on('unhandledRejection', (e) => {
+  dlog('fatal', 'unhandledRejection', { error: e && e.message });
 });

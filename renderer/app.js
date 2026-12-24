@@ -344,6 +344,58 @@ async function init() {
     (meta.mock ? 'MOCK MODE' : 'hardware mode');
   setConnected(false);
   renderMacros();
+  initDebug();
+}
+
+// --- debug log panel -------------------------------------------------------
+let liveLog = [];
+function initDebug() {
+  // Stream live log entries from main into the panel.
+  window.attackshark.onLog((entry) => {
+    liveLog.push(entry);
+    if (liveLog.length > 500) liveLog = liveLog.slice(-500);
+    if ($('#tab-debug').classList.contains('active')) renderLog();
+  });
+  $('#btn-log-refresh').addEventListener('click', refreshLog);
+  $('#btn-log-clear').addEventListener('click', () => {
+    liveLog = [];
+    renderLog();
+  });
+  $('#btn-log-save').addEventListener('click', async () => {
+    const res = await window.attackshark.getLog();
+    const text = res.ok ? res.text : liveLog.map((e) => JSON.stringify(e)).join('\n');
+    const blob = new Blob([text], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'attackshark-hub-debug.log';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  // Re-render when the Debug tab is opened.
+  $$('.tab').forEach((t) => {
+    if (t.dataset.tab === 'debug') t.addEventListener('click', refreshLog);
+  });
+}
+
+function renderLog() {
+  const lines = liveLog.map((e) => {
+    const data = e.data !== undefined && e.data !== null ? '  ' + JSON.stringify(e.data) : '';
+    return `${e.t.slice(11, 23)} [${e.scope}] ${e.msg}${data}`;
+  });
+  $('#log-out').value = lines.join('\n');
+  $('#log-out').scrollTop = $('#log-out').scrollHeight;
+}
+
+async function refreshLog() {
+  const res = await window.attackshark.getLog();
+  if (res.ok) {
+    $('#log-path').textContent = res.path;
+    $('#log-out').value = res.text;
+    $('#log-out').scrollTop = $('#log-out').scrollHeight;
+  } else {
+    $('#log-path').textContent = 'log file: ' + (res.error || 'unavailable');
+    renderLog();
+  }
 }
 
 init();
