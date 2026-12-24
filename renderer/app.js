@@ -48,7 +48,10 @@ $('#btn-connect').addEventListener('click', async () => {
   setConnected(false, 'Connecting…');
   const res = await window.attackshark.connect();
   if (res.ok) {
-    setConnected(true, res.mock ? 'Demo (mock device)' : 'Connected ' + (res.pid || ''));
+    const label = res.mock ? 'Demo (mock device)'
+      : 'Connected ' + (res.pid || '') + (res.probed === false ? ' (UNPROBED)' : '');
+    setConnected(true, label);
+    if (res.warning) alert(res.warning);
     await refresh();
   } else {
     setConnected(false, 'Not found');
@@ -320,6 +323,13 @@ async function refresh() {
   const s = await window.attackshark.status();
   if (s.connected) {
     config = s.config;
+    if (s.silent) {
+      setConnected(true, 'Connected (device silent)');
+      $('#battery-text').textContent = '—';
+      $('#fw-text').textContent = '—';
+      alert(s.error || 'Device did not answer any read command.');
+      return;
+    }
     renderStatus(s);
     renderButtons();
     renderDpi();

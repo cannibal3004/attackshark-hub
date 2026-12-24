@@ -7,6 +7,7 @@
     "start": "electron .",
     "start:mock": "cross-env ATTACKSHARK_MOCK=1 electron .",
     "test": "node test/run-tests.js && node test/hid-normalize-test.js",
+    "diagnose": "node tools/diagnose.js",
     "rebuild": "electron-rebuild -f -w node-hid"
   },
   "license": "MIT",

@@ -14,6 +14,7 @@
 const { app, BrowserWindow, ipcMain } = require('electron');
 const path = require('path');
 const { ConnectionManager } = require('./device');
+const { VID, PIDS } = require('./protocol');
 
 const USE_MOCK = process.env.ATTACKSHARK_MOCK === '1' || process.argv.includes('--mock');
 
@@ -49,8 +50,6 @@ function createWindow() {
  * firmwares are silent on the probe read yet work for real commands).
  */
 async function tryConnectHardware() {
-  const { ConnectionManager } = require('./device');
-  const { VID, PIDS } = require('./protocol');
   const pids = [...PIDS.USB, ...PIDS.WIRELESS8];
   const errors = [];
   let fallback = null; // last manager that opened but didn't answer
@@ -82,17 +81,23 @@ async function tryConnectHardware() {
   }
   if (fallback) {
     manager = fallback;
+    const d = fallback.deviceInfo || {};
     return {
       ok: true,
       mock: false,
-      pid: '0x' + (fallback.deviceInfo || {}).productId || 'unknown',
-      product: (fallback.deviceInfo || {}).product || '(unknown product)',
+      pid: '0x' + normalizePidHex(d.productId),
+      product: d.product || '(unknown product)',
       probed: false,
-      warning: 'interface opened but did not answer the probe read; ' +
-        'commands may still work — try Status.',
+      warning: 'interface opened but did NOT answer the probe read — the device ' +
+        'is reachable but may use a different command encoding. Run ' +
+        '`npm run diagnose` and send me the output.',
     };
   }
   return { ok: false, error: errors.join('\n') };
+}
+
+function normalizePidHex(v) {
+  return ((v >>> 0) & 0xffff).toString(16);
 }
 
 ipcMain.handle('as:connect', async (_evt, opts = {}) => {
@@ -121,12 +126,23 @@ ipcMain.handle('as:disconnect', async () => {
 
 ipcMain.handle('as:status', async () => {
   if (!manager) return { connected: false };
-  const [battery, version, online, config] = await Promise.all([
+  const results = await Promise.all([
     manager.battery(),
     manager.version(),
     manager.online(),
     manager.readConfig(),
   ]);
+  const [battery, version, online, config] = results;
+  const allNull = battery === null && version === null && online === null;
+  if (allNull) {
+    return {
+      connected: true,
+      silent: true,
+      error: 'Device opened but did not answer any read command. ' +
+        'Run `npm run diagnose` (device plugged in) and send me the output.',
+      config,
+    };
+  }
   return { connected: true, battery, version, online, config };
 });
 
