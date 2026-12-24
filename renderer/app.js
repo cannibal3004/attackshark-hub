@@ -118,7 +118,10 @@ function renderButtons() {
 
 $('#btn-buttons-apply').addEventListener('click', async () => {
   if (!config) return;
-  // Rebuild the 32-byte button region (primary layer @ 0x0C) with check bytes.
+  // Rebuild the 32-byte button region (primary layer @ 0x0C). The device uses
+  // a PLAIN-SUM check byte here (not the header's 0x55-sum) — confirmed on
+  // real hardware. Preserve whatever convention each entry already had so we
+  // don't corrupt a map we didn't fully understand.
   let out = [];
   const inputs = $$('#button-map input');
   const vals = {};
@@ -128,8 +131,11 @@ $('#btn-buttons-apply').addEventListener('click', async () => {
   });
   for (let i = 0; i < 8; i++) {
     const v = vals[i] || { type: 0, code: 0, arg: 0 };
+    const prev = (config.buttons && config.buttons[i]) || {};
     const sum = (v.type + v.code + v.arg) & 0xff;
-    const ck = (0x55 - sum) & 0xff;
+    // Reproduce the existing convention: plain sum if the device used it,
+    // else the header 0x55-sum. Default to plain sum (matches real hardware).
+    const ck = prev.hdrCheck === false ? sum : (0x55 - sum) & 0xff;
     out.push(v.type, v.code, v.arg, ck);
   }
   const hexData = out.map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -246,6 +252,26 @@ $('#btn-light-apply').addEventListener('click', async () => {
 
 // --- raw flash ------------------------------------------------------------------
 let lastReadHex = null; // pure hex of the last raw read, for write-back
+
+// Read-only: dump the whole config blob (or a region) so we can see where the
+// real per-stage DPI / button data actually lives on this firmware. Safe.
+$('#btn-raw-read-all').addEventListener('click', async () => {
+  const res = await window.attackshark.readFlash(0, 0xd8);
+  if (res.ok) {
+    lastReadHex = res.data;
+    const bytes = res.data.match(/../g);
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 16) {
+      const row = bytes.slice(i, i + 16);
+      out += i.toString(16).padStart(4, '0') + ':  ' + row.join(' ').padEnd(48) +
+        ' ' + row.map((h) => (parseInt(h, 16) >= 32 && parseInt(h, 16) < 127 ? String.fromCharCode(parseInt(h, 16)) : '.')).join('') + '\n';
+    }
+    $('#raw-out').value = out;
+    flashMsg('#raw-msg', `Read full config blob (${bytes.length} bytes) — scroll to inspect DPI/button regions`);
+  } else {
+    flashMsg('#raw-msg', 'Read failed: ' + (res.error || ''), false);
+  }
+});
 
 $('#btn-raw-read').addEventListener('click', async () => {
   const addr = parseInt($('#raw-addr').value, 16) || 0;

@@ -164,8 +164,12 @@ test('parseConfig reads scalars + 4 DPI stages + buttons + LED bar', () => {
   assert.strictEqual(cfg.dpiGrade, 8);
   assert.deepStrictEqual(cfg.dpiStages, [800, 1600, 3200, 6400]);
   assert.strictEqual(cfg.buttons.length, 8);
-  assert.deepStrictEqual(cfg.buttons[0], { type: 1, code: 1, arg: 0 });
-  assert.deepStrictEqual(cfg.buttons[7], { type: 1, code: 8, arg: 0 });
+  assert.strictEqual(cfg.buttons[0].type, 1);
+  assert.strictEqual(cfg.buttons[0].code, 1);
+  assert.strictEqual(cfg.buttons[0].arg, 0);
+  assert.strictEqual(cfg.buttons[7].type, 1);
+  assert.strictEqual(cfg.buttons[7].code, 8);
+  assert.strictEqual(cfg.buttons[7].arg, 0);
   assert.deepStrictEqual(cfg.ledBar, [0xff, 0x00, 0x00, 0x00, 0xff, 0x00]);
 });
 test('parseConfig falls back to defaults on corrupted field', () => {

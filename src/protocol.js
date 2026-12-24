@@ -185,19 +185,38 @@ function parseConfig(blob) {
   cfg.reportRate = field8(0x06, 0);
   cfg.dpiGrade = field8(0xa9, 8);
 
+  // DPI stages: the RE'd offsets (0xC3/0xC8/0xCD/0xD2) hold 4-byte values with
+  // a (0x55 - sum) check byte. NOTE: on the X11 Ultra (fw 3.3) these read as
+  // identical placeholder values (00 00 80 3f), so the real per-stage DPI may
+  // live elsewhere or be derived — DO NOT trust these numbers until confirmed
+  // against a Raw Flash capture (see the Raw flash tab). Read as raw LE-u32;
+  // no float interpretation (00 00 80 3f is NOT a useful float here).
   for (const off of [0xc3, 0xc8, 0xcd, 0xd2]) {
     const v = field32(off);
     if (v !== null) cfg.dpiStages.push(v);
   }
 
+  // Button maps: 8 x (type, code, arg) + 1 check byte, primary @ 0x0C,
+  // secondary @ 0x2C. The check convention differs between field types on
+  // real hardware: header fields use (0x55 - sum) but the button region uses a
+  // plain sum. Accept EITHER so we never blank out a valid map; remember which
+  // convention each entry used so the write path can reproduce it.
   const readButtons = (base) => {
     const out = [];
     for (let k = 0; k < 8; k++) {
       const i = base + k * 4;
-      if (i + 3 < blob.length && blob[i + 3] === valueCheck((blob[i] + blob[i + 1] + blob[i + 2]) & 0xff)) {
-        out.push({ type: blob[i], code: blob[i + 1], arg: blob[i + 2] });
+      if (i + 3 >= blob.length) {
+        out.push({ type: 0, code: 0, arg: 0, check: 0 });
+        continue;
+      }
+      const sum = (blob[i] + blob[i + 1] + blob[i + 2]) & 0xff;
+      const chk = blob[i + 3];
+      const hdrOk = chk === valueCheck(sum); // (0x55 - sum)
+      const sumOk = chk === sum; // plain sum
+      if (hdrOk || sumOk) {
+        out.push({ type: blob[i], code: blob[i + 1], arg: blob[i + 2], check: chk, hdrCheck: hdrOk });
       } else {
-        out.push({ type: 0, code: 0, arg: 0 });
+        out.push({ type: 0, code: 0, arg: 0, check: 0, hdrCheck: true });
       }
     }
     return out;
