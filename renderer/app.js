@@ -148,28 +148,22 @@ function renderButtons() {
 }
 
 // --- DPI ----------------------------------------------------------------------
-// Confirmed layout (A/B flash diffs): records 0-4 @ 0x0C..0x1F are the 5 FIXED
-// stages (DPI = (code+1)*50). Record 5 @ 0x20 is the CURRENT/ACTIVE stage value
-// (what the official software's "stage 6" edits). 0x04 is the active stage's
-// high-DPI grade selector: 0 = value fits the 8-bit code (<=12800, stored at
-// 0x20); non-zero = value is DPIGrade[0x04] and 0x20 is a marker.
-const DPI_FIXED = 5; // records 0-4 fixed; record 5 = active
-
+// Confirmed layout (Jamie's controlled A/B flash diffs, 3 dumps): ALL SIX stage
+// records @ 0x0C..0x23 are real stages with the same (code+1)*50 encoding.
+// The firmware stores an 8-bit code, so high values WRAP: code = (DPI/50 - 1)
+// mod 256 (verified: 24000 -> code 223 -> displays 11200). 0x04 is a high-DPI
+// flag set only for the special >12800 stage-6 value; it does NOT change the
+// displayed value.
 function renderDpi() {
   if (!config) return;
   const stages = config.dpiStages || [];
-  const fixed = stages.slice(0, DPI_FIXED);
-  const active = config.activeDpi;
-  const gradeIdx = config.dpiGradeIndex != null ? config.dpiGradeIndex : 0;
   const note = $('#dpi-grade-note');
   if (note) {
+    const hi = config.dpiHighFlag ? ` · high-DPI flag ${config.dpiHighFlag}` : '';
     note.textContent =
-      `fixed stages: ${fixed.filter((v) => v != null).join(', ') || '(none)'} · ` +
-      `ACTIVE: ${active != null ? active : '—'}` +
-      (gradeIdx ? ` (high-DPI grade ${gradeIdx})` : '');
+      `stages: ${stages.filter((v) => v != null).join(', ') || '(none read)'}` + hi;
   }
-  // 5 fixed stage inputs + 1 active-stage input. The HTML has 4 fixed inputs;
-  // we create the 5th fixed + the active one dynamically.
+  // Six stage inputs. The HTML has 4; create the 5th and 6th dynamically.
   for (let i = 0; i < 6; i++) {
     let el = $('#dpi-' + i);
     if (!el) {
@@ -177,8 +171,7 @@ function renderDpi() {
       if (grid && i >= grid.children.length) {
         const field = document.createElement('div');
         field.className = 'field';
-        const label = i < DPI_FIXED ? `Stage ${i + 1}` : 'ACTIVE (current)';
-        field.innerHTML = `<label>${label}</label><input type="number" id="dpi-${i}" min="50" max="42000" step="50" />`;
+        field.innerHTML = `<label>Stage ${i + 1}</label><input type="number" id="dpi-${i}" min="50" max="12800" step="50" />`;
         grid.appendChild(field);
       }
       el = $('#dpi-' + i);
@@ -204,16 +197,15 @@ function renderDpi() {
 }
 
 $('#btn-dpi-apply').addEventListener('click', async () => {
-  // Write the 5 fixed stage records @ 0x0C (stride 4, {code, code, 0, check}).
-  // The ACTIVE stage (@0x20) is edited separately and involves the 0x04 grade
-  // selector — left out here until the write path is verified on hardware.
+  // Write all 6 stage records @ 0x0C (stride 4, {code, code, 0, check}) where
+  // code = (DPI/50 - 1) mod 256 (the firmware's 8-bit wrap).
   // NOTE: writes are UNVERIFIED on real hardware (cmd 0x07).
   let out = [];
-  for (let i = 0; i < DPI_FIXED; i++) {
+  for (let i = 0; i < 6; i++) {
     const el = $('#dpi-' + i);
     const dpi = el && el.value ? +el.value : null;
     if (dpi == null) continue;
-    const code = Math.max(0, Math.min(255, Math.round(dpi / 50) - 1));
+    const code = ((Math.round(dpi / 50) - 1) % 256 + 256) % 256;
     const sum = (code + code + 0) & 0xff;
     out.push(code, code, 0, (0x55 - sum) & 0xff);
   }
@@ -226,7 +218,7 @@ $('#btn-dpi-apply').addEventListener('click', async () => {
   if (res.ok) {
     config = res.config;
     renderDpi();
-    flashMsg('#dpi-msg', 'Fixed DPI stages written + verified');
+    flashMsg('#dpi-msg', 'DPI stages written + verified');
   } else {
     flashMsg('#dpi-msg', 'Write failed: ' + (res.error || ''), false);
   }
