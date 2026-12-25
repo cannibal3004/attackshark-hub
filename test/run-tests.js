@@ -390,6 +390,27 @@ console.log('\n== MockDevice end-to-end ==');
     assert.strictEqual(v.minor, 3);
     await mgr.close();
   });
+  await atest('mock: writeFlashVerified (polling) then readConfig reflects change', async () => {
+    const mgr = await ConnectionManager.openMock();
+    // Change polling rate from 1000Hz (0x08) to 2000Hz (0x10) via the verified
+    // write path (write + readback + match). Field 0 = polling at blob 0x00.
+    const res = await mgr.writeFlashVerified(0x00, Buffer.from([0x10, 0x55 - 0x10]));
+    assert.ok(res.ok, 'writeFlashVerified ok: ' + res.error);
+    assert.ok(res.verified, 'readback matched');
+    assert.strictEqual(res.config.pollingHz, 2000, 'polling updated to 2000Hz');
+    await mgr.close();
+  });
+  await atest('mock: writeFlashVerified to unknown address FAILS verification', async () => {
+    const mgr = await ConnectionManager.openMock();
+    // Address 0xff is not a known config field -> the mock echoes the write but
+    // does not change flash -> readback mismatch -> verified=false. This proves
+    // the verified path catches ignored writes (the real-device behaviour).
+    const res = await mgr.writeFlashVerified(0xff, Buffer.from([0xaa, 0x55 - 0xaa]));
+    assert.ok(!res.ok, 'writeFlashVerified must fail on an unknown address');
+    assert.ok(!res.verified, 'verified must be false');
+    assert.ok(/not confirmed|ignored/i.test(res.error || ''), 'error explains the failure');
+    await mgr.close();
+  });
   await atest('mock: writeField (polling) then readConfig reflects change', async () => {
     const mgr = await ConnectionManager.openMock();
     // Change polling rate from 1000Hz (0x08) to 2000Hz (0x10) via the vendor

@@ -691,12 +691,15 @@ class ConnectionManager {
    * VENDOR FIELD-WRITE (cmd 0x07) — the REAL write path.
    *
    * Discovered by decompiling the vendor's ProtocolDataUpdate (FUN_180007ea0):
-   * the vendor writes to NAMED FIELDS by index, NOT to raw flash addresses:
-   *   [0]=0x08 [1]=0x07 [2]=0x00 [3]=0x00 [4]=FIELD_IDX [5]=LEN [6..]=DATA
-   * frame[4] is a field index; the firmware maps it to an internal config slot.
-   * Unknown indices are silently ignored (frame echoed, nothing changes).
+   * the write frame carries a 16-BIT FLASH ADDRESS at frame[3..4] (big-endian),
+   * length at frame[5], data at frame[6..]. The "field index" IS the address:
+   *   [0]=0x08 [1]=0x07 [2]=0x00 [3]=addr>>8 [4]=addr&0xff [5]=LEN [6..]=DATA
+   * The device accepts writes to KNOWN config addresses (0x00 polling, 0x0c DPI
+   * stages, 0x2c DPI LEDs, 0x60 buttons, 0xa0 LED bar, ...) and silently
+   * ignores unused regions (frame echoed, nothing changes). Verified on real
+   * hardware: writing 0x00 (polling) works; writing 0x06 (unused) does not.
    *
-   * `data` is the field payload (value + check bytes for 2-byte fields).
+   * This is equivalent to writeFlash but kept as the named "field" API.
    */
   async writeField(fieldIdx, data, longRange = false) {
     const resp = await this._transact(buildFieldWrite(fieldIdx, data, longRange));
@@ -704,20 +707,48 @@ class ConnectionManager {
   }
 
   /**
-   * Write `data` to flash at `addr` and read it back; returns { written, readback,
-   * match }. The readback is the ground truth — the write ACK alone proves
-   * nothing about whether flash was actually programmed.
-   *
-   * NOTE: this uses the RAW-address framing (buildFlashFrame), which the real
-   * device IGNORES (it expects field-index framing). Kept for the MockDevice
-   * and for the old open-source-style path; prefer writeField for real HW.
+   * Write `data` to flash at `addr`, 10 bytes per chunk, then READ IT BACK and
+   * verify the readback matches. Returns { ok, verified, readback, config,
+   * error }. The readback is the ground truth — the write ACK alone proves
+   * nothing (the device echoes ignored writes too). This is the path every
+   * UI write button should use so we never claim success on a no-op.
    */
-  async writeVerify(addr, data) {
-    const written = await this.writeFlash(addr, data);
-    const readback = await this.readFlash(addr, data.length);
-    const match =
-      written && readback.length === data.length && readback.equals(data);
-    return { written, readback, match };
+  async writeFlashVerified(addr, data) {
+    try {
+      // Write in 10-byte chunks (cmd 0x07, address at [3..4]).
+      for (let i = 0; i < data.length; i += 10) {
+        const chunk = data.subarray(i, Math.min(i + 10, data.length));
+        const resp = await this._transact(
+          buildFlashFrame(CMD.FLASH_WRITE, addr + i, chunk.length, chunk)
+        );
+        if (!resp) {
+          return {
+            ok: false,
+            verified: false,
+            error: 'write chunk at 0x' + (addr + i).toString(16) + ' got no response',
+          };
+        }
+      }
+      // Read back and compare.
+      const readback = await this.readFlash(addr, data.length);
+      const match = readback.length === data.length && readback.equals(data);
+      if (!match) {
+        return {
+          ok: false,
+          verified: false,
+          readback: readback.toString('hex'),
+          error:
+            'write not confirmed: readback ' + readback.toString('hex') +
+            ' != written ' + data.toString('hex') +
+            ' (the device may have ignored this address — it is not a known ' +
+            'config field, or the write needs a different framing)',
+        };
+      }
+      const config = await this.readConfig();
+      return { ok: true, verified: true, config };
+    } catch (e) {
+      return { ok: false, verified: false, error: e.message };
+    }
   }
 
   /**

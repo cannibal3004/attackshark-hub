@@ -209,7 +209,7 @@ ipcMain.handle('as:writeFlash', async (_evt, { addr, data } = {}) => {
   if (!manager) return { ok: false, error: 'not connected' };
   try {
     dlog('ipc', 'as:writeFlash', { addr: '0x' + addr.toString(16), len: data.length / 2 });
-    const res = await manager.writeFlash(addr, Buffer.from(data, 'hex'));
+    const res = await manager.writeFlashVerified(addr, Buffer.from(data, 'hex'));
     return { ok: res.ok, verified: res.verified, config: res.config, error: res.error };
   } catch (e) {
     dlog('ipc', 'as:writeFlash threw', { error: e.message });

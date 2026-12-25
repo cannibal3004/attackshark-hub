@@ -88,6 +88,11 @@ function renderStatus(s) {
   if (pollEl && config) {
     pollEl.textContent = config.pollingHz != null ? config.pollingHz + ' Hz' : '—';
   }
+  // Sync the polling-rate selector to the current value.
+  const pollSel = $('#poll-select');
+  if (pollSel && config && config.pollingHz != null) {
+    pollSel.value = String(config.pollingHz);
+  }
 
   const sel = $('#profile-select');
   sel.innerHTML = '';
@@ -214,7 +219,8 @@ $('#btn-dpi-apply').addEventListener('click', async () => {
   // Inactive stages (index >= dpiStageCount) are written with their CURRENT
   // stored values (unchanged) so we never clobber them.
   // Official software caps at 42000; values above that are rejected.
-  // NOTE: writes are UNVERIFIED on real hardware (cmd 0x07).
+  // The write is VERIFIED by readback in the main process (writeFlashVerified)
+  // — confirmed working on real hardware via the field-write self-test.
   const activeCount = config && config.dpiStageCount != null ? config.dpiStageCount : 6;
   let out = [];
   for (let i = 0; i < 6; i++) {
@@ -438,6 +444,29 @@ $('#btn-selftest').addEventListener('click', async () => {
   if (st && st.ok && st.config) {
     config = st.config;
     renderStatus(st);
+  }
+});
+
+// --- polling rate --------------------------------------------------------------
+$('#btn-poll').addEventListener('click', async () => {
+  if (!connected) {
+    flashMsg('#poll-msg', 'Connect first', false);
+    return;
+  }
+  const hz = +$('#poll-select').value;
+  const byte = Math.round(hz / 125) & 0xff;
+  // Write field 0 (polling rate, flash 0x00) = {value, check}. The write is
+  // VERIFIED by readback in the main process — we never claim success on an
+  // ignored write.
+  const data = [byte, (0x55 - byte) & 0xff];
+  const hexData = data.map((b) => b.toString(16).padStart(2, '0')).join('');
+  const res = await window.attackshark.writeFlash(0x00, hexData);
+  if (res.ok) {
+    config = res.config;
+    renderStatus({ connected: true, config });
+    flashMsg('#poll-msg', `Polling set to ${hz} Hz (verified)`);
+  } else {
+    flashMsg('#poll-msg', 'Write failed: ' + (res.error || ''), false);
   }
 });
 
