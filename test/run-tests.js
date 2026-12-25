@@ -449,10 +449,14 @@ console.log('\n== MockDevice end-to-end ==');
     assert.ok(before.equals(after), 'unknown field index did not change flash');
     await mgr.close();
   });
-  await atest('mock: setProfile acks', async () => {
+  await atest('mock: setProfile returns updated config with correct profileIndex', async () => {
     const mgr = await ConnectionManager.openMock();
-    const ok = await mgr.setProfile(3);
-    assert.ok(ok);
+    // setProfile now returns the re-read config (not a boolean). The mock
+    // seeds blob[0x4C]=0x01 (profile 1, 0-based index 0). Switching to
+    // profile 3 (0-based index 2) should update the config.
+    const cfg = await mgr.setProfile(2);
+    assert.ok(cfg && typeof cfg === 'object', 'setProfile returns a config object');
+    assert.strictEqual(cfg.profileIndex, 2, 'profileIndex updated to 2 (0-based)');
     await mgr.close();
   });
   await atest('mock: factoryReset reloads defaults', async () => {

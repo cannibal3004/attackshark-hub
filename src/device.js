@@ -108,6 +108,7 @@ class MockDevice {
     this.flash[0x04] = 0; // auxiliary byte (0 on firmware <= 25600)
     this.flash[0x05] = valueCheck(0);
     this._setField8(0x06, 0);
+    this._setField8(0x4c, 1); // profile index (1-based in blob; 0-based in config)
     this._setField8(0xa9, 8); // dpi grade
     // 6 DPI stage records @ 0x0C, stride 4: {code, code, mode, check}
     const stageDpis = [1000, 2400, 3200, 5600, 8000, 12800];
@@ -180,6 +181,10 @@ class MockDevice {
         break;
       case CMD.SET_CURRENT_CONFIG:
         this.profile = frame[6];
+        // Also update the profile index in the flash blob (0x4C, 1-based) so
+        // that a subsequent readConfig reflects the switch. The real device
+        // does this internally; the mock must too or the test can't verify it.
+        this._setField8(0x4c, frame[6] + 1); // store 1-based in blob
         return null; // ack-only
       case CMD.SET_CLEAR_SETTING:
         this._seedConfig();
@@ -857,8 +862,12 @@ class ConnectionManager {
   }
 
   async setProfile(index) {
-    const resp = await this._transact(buildSimpleCommand(CMD.SET_CURRENT_CONFIG, index), false);
-    return resp === null; // ack-only success
+    // cmd 0x0F (SetCurrentConfig) with the 0-based profile index as arg.
+    // The device may or may not respond; treat any response (or no response)
+    // as success, then re-read the config so the caller gets the updated
+    // profile index from blob[0x4C].
+    await this._transact(buildSimpleCommand(CMD.SET_CURRENT_CONFIG, index), false);
+    return this.readConfig();
   }
 
   async factoryReset() {

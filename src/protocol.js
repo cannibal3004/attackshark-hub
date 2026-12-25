@@ -323,7 +323,7 @@ function parseConfig(blob) {
   const cfg = {
     pollingHz: 1000,
     dpiStageCount: 6, // active DPI stages (1-6); records beyond it stay stored
-    profileIndex: 2,
+    profileIndex: 0, // 0-based; read from blob[0x4C] (1-based) - 1 below
     dpiGrade: 8,
     dpiStages: [], // decoded DPI values, one per stage record
     dpiStageRaw: [], // raw {code, check} per stage record
@@ -356,6 +356,12 @@ function parseConfig(blob) {
   // 42000-era dump — see header notes. Not part of the stage encoding.)
   cfg.aux04 = field8(0x04, 0);
   cfg.dpiGrade = field8(0xa9, 8);
+  // 0x4C = profile index (1-based in the blob; stored 0-based here so the UI
+  // dropdown comparison `profileIndex === i` works directly). Confirmed by
+  // Jamie's 4-profile dump: P1 blob[0x4C]=0x01, P2 blob[0x4C]=0x02. The
+  // vendor's ProtocolDataCompareUpdate writes field 0x4C when the profile
+  // index changes (struct offset 0x54 -> field 0x4C, len 2, {value, check}).
+  cfg.profileIndex = Math.max(0, field8(0x4c, 1) - 1);
 
   // DPI stages: ALL SIX records (0x0C..0x23) are real stages. Record =
   // {code, code, mode, check}; mode selects the range (0x00: 50..12800 step 50,

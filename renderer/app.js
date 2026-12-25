@@ -96,8 +96,8 @@ function renderStatus(s) {
 
   const sel = $('#profile-select');
   sel.innerHTML = '';
-  // Profile count is not in the blob (profileIndex@0xA9 is the current
-  // profile, not a count); the official software shows a fixed list. Keep 6.
+  // Profile index is read from blob[0x4C] (1-based in flash, stored 0-based
+  // in config). The official software shows a fixed list; keep 6 profiles.
   const count = 6;
   for (let i = 0; i < count; i++) {
     const o = document.createElement('option');
