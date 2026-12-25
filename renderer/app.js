@@ -148,20 +148,21 @@ function renderButtons() {
 }
 
 // --- DPI ----------------------------------------------------------------------
-// Confirmed layout (Jamie's controlled A/B flash diffs, 3 dumps): ALL SIX stage
-// records @ 0x0C..0x23 are real stages with the same (code+1)*50 encoding.
-// The firmware stores an 8-bit code, so high values WRAP: code = (DPI/50 - 1)
-// mod 256 (verified: 24000 -> code 223 -> displays 11200). 0x04 is a high-DPI
-// flag set only for the special >12800 stage-6 value; it does NOT change the
-// displayed value.
+// CONFIRMED layout (13 controlled official-software dumps): all six stage
+// records @ 0x0C..0x23 are real stages, record = {code, code, mode, check}.
+// The MODE byte selects the range:
+//   0x00: DPI =  50*(code+1)         50..12800,  step 50
+//   0x44: DPI =  50*(code+1) + 12800 12850..25600, step 50
+//   0x55: DPI = 100*(code+1) + 25600 25700..51200, step 100
+// check = (0x55-(code+code+mode))&0xff. Decode reproduces the official
+// software's displayed value for every dump tested (50..42000).
 function renderDpi() {
   if (!config) return;
   const stages = config.dpiStages || [];
   const note = $('#dpi-grade-note');
   if (note) {
-    const hi = config.dpiHighFlag ? ` · high-DPI flag ${config.dpiHighFlag}` : '';
     note.textContent =
-      `stages: ${stages.filter((v) => v != null).join(', ') || '(none read)'}` + hi;
+      `stages: ${stages.filter((v) => v != null).join(', ') || '(none read)'}`;
   }
   // Six stage inputs. The HTML has 4; create the 5th and 6th dynamically.
   for (let i = 0; i < 6; i++) {
@@ -171,7 +172,7 @@ function renderDpi() {
       if (grid && i >= grid.children.length) {
         const field = document.createElement('div');
         field.className = 'field';
-        field.innerHTML = `<label>Stage ${i + 1}</label><input type="number" id="dpi-${i}" min="50" max="12800" step="50" />`;
+        field.innerHTML = `<label>Stage ${i + 1}</label><input type="number" id="dpi-${i}" min="50" max="51200" step="50" />`;
         grid.appendChild(field);
       }
       el = $('#dpi-' + i);
@@ -197,17 +198,21 @@ function renderDpi() {
 }
 
 $('#btn-dpi-apply').addEventListener('click', async () => {
-  // Write all 6 stage records @ 0x0C (stride 4, {code, code, 0, check}) where
-  // code = (DPI/50 - 1) mod 256 (the firmware's 8-bit wrap).
+  // Write all 6 stage records @ 0x0C (stride 4, {code, code, mode, check}).
+  // Encoding via protocol.dpiValueToStage (mode-byte ranges — see renderDpi).
   // NOTE: writes are UNVERIFIED on real hardware (cmd 0x07).
   let out = [];
   for (let i = 0; i < 6; i++) {
     const el = $('#dpi-' + i);
     const dpi = el && el.value ? +el.value : null;
     if (dpi == null) continue;
-    const code = ((Math.round(dpi / 50) - 1) % 256 + 256) % 256;
-    const sum = (code + code + 0) & 0xff;
-    out.push(code, code, 0, (0x55 - sum) & 0xff);
+    const s = window.attackshark.dpiValueToStage(dpi);
+    if (!s) {
+      flashMsg('#dpi-msg', `Stage ${i + 1}: ${dpi} not encodable (50..51200, off-step)`, false);
+      return;
+    }
+    const sum = (s.b0 + s.b0 + s.mode) & 0xff;
+    out.push(s.b0, s.b0, s.mode, (0x55 - sum) & 0xff);
   }
   if (!out.length) {
     flashMsg('#dpi-msg', 'Nothing to write', false);

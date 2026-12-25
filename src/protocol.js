@@ -154,19 +154,26 @@ function parseFrame(frame) {
  *        verified: 4000Hz->0x20(32), 2000Hz->0x10(16). NOT device_id (an
  *        earlier misreading); it changes with the polling-rate setting.
  *   0x02 button_count (byte + check)
- *   0x04 high-DPI FLAG (byte + check). 0 normally. Set to a grade index ONLY
- *        for the special >12800 "high-DPI" stage-6 value (verified: setting
- *        stage 6 to 42000 wrote 0x04=05). It does NOT change what stage 6
- *        displays — the displayed value is always (code+1)*50 from the 0x20
- *        record. Exact semantics beyond "high-DPI marker" not fully pinned.
+ *   0x04 (byte + check; 0 on all firmware up to 25600. Was 05 in one early
+ *        42000-era dump — likely written by the vendor software's "long-range"
+ *        path or leftover state; not part of the stage encoding, proven by the
+ *        later 42000 dump where 0x04=00 still stored the correct value.)
  *   0x06 (byte + check; unused / zero on this firmware)
- *   0x0C 6 x DPI stage records, stride 4: {code, code, 0, check}
- *        ALL SIX are real stages (1-6), same encoding: DPI = (code+1)*50, code
- *        duplicated in bytes 0+1, check = (0x55-(code+code))&0xff.
- *        Verified: 1000->13 13 00 2f, 1600->1f 1f 00 17.
- *        Stage 6 (record 5 @ 0x20) is user-editable; high values WRAP mod 256
- *        in the 8-bit code (verified: 24000 -> code 223 -> displays 11200;
- *        42000 -> special marker -> displays 8200).
+ *   0x0C 6 x DPI stage records, stride 4: {code, code, mode, check}
+ *        ALL SIX are real stages (1-6). FINAL encoding, verified against 13
+ *        controlled official-software dumps — byte 2 is a MODE byte, NOT zero:
+ *          mode 0x00:  DPI =  50*(code+1)        range    50..12800, step 50
+ *          mode 0x44:  DPI =  50*(code+1) + 12800 range 12850..25600, step 50
+ *          mode 0x55:  DPI = 100*(code+1) + 25600 range 25700..51200, step 100
+ *        code duplicated in bytes 0+1; check = (0x55-(code+code+mode))&0xff.
+ *        Verified (set -> record -> decoded):
+ *          50    -> 00 00 00 55 -> 50        12800 -> ff ff 00 57 -> 12800
+ *          12850 -> 00 00 44 11 -> 12850     24000 -> df df 44 53 -> 24000
+ *          25600 -> ff ff 44 13 -> 25600     38400 -> 7f 7f 55 02 -> 38400
+ *          42000 -> a3 a3 55 ba -> 42000      3600 -> 47 47 00 c7 -> 3600
+ *        Mode 0x55's +25600 base and step 100 match Config.ini DPIRange's
+ *        26100..42000/100 segment (code 4 = 26100). Two earlier wrong models:
+ *        "mod-256 wrap" (garbled 24000 as 11200) and "a3 a3 55 = marker".
  *   0x2C 8 x DPI-LED colour records, stride 4: {R, G, B, 0x55-sum check}
  *        (verified: red/green/blue/yellow/cyan/magenta match the software)
  *   0x60 button/action records, stride 4: {type, code, arg, 0x55-sum check}
@@ -183,22 +190,54 @@ const DPI_STAGE_COUNT = 6; // all six are real stages (1-6)
 const DPI_LED_BASE = 0x2c; // 8 DPI-LED colour records, stride 4
 const BUTTON_BASE = 0x60; // button/action records, stride 4
 
-// Vendor DPI grade table (Config.ini DPIGrade). Reference only — the displayed
-// stage value is always (code+1)*50; this table is the vendor's named grades.
+// Vendor DPI grade table (Config.ini DPIGrade). Reference only — stage values
+// are stored with the mode-byte encoding below, not by grade index.
 const DPI_GRADE_TABLE = [1200, 2400, 3200, 5600, 8000, 42000, 6000, 8000];
 
-/** Decode a DPI stage code byte to a DPI value: (code + 1) * 50. */
+// --- DPI stage encoding (FINAL, verified vs 13 official-software dumps) ---
+// A stage record is {code, code, mode, check}. The mode byte selects the
+// range; the code is the position within it:
+//   mode 0x00: DPI =  50*(code+1)          50..12800,  step 50
+//   mode 0x44: DPI =  50*(code+1) + 12800  12850..25600, step 50
+//   mode 0x55: DPI = 100*(code+1) + 25600  25700..51200, step 100
+// Verified: 50->00 00 00, 12800->ff ff 00, 12850->00 00 44, 24000->df df 44,
+// 25600->ff ff 44, 38400->7f 7f 55, 42000->a3 a3 55, 3600->47 47 00.
+const DPI_MODES = [
+  { mode: 0x00, base: 0, step: 50, max: 12800 },
+  { mode: 0x44, base: 12800, step: 50, max: 25600 },
+  { mode: 0x55, base: 25600, step: 100, max: 51200 },
+];
+
+/**
+ * Decode a DPI stage record {b0, b2} to a DPI value.
+ * mode = b2 (range selector), value = base + step*(b0+1).
+ */
+function dpiStageToValue(b0, modeByte) {
+  const m = DPI_MODES.find((m) => m.mode === modeByte);
+  if (!m) return null;
+  return m.base + m.step * (b0 + 1);
+}
+/**
+ * Encode a DPI value to a stage record {b0, mode}. Picks the smallest mode
+ * whose range contains the value; null if outside 50..51200 or off-step.
+ */
+function dpiValueToStage(dpi) {
+  for (const m of DPI_MODES) {
+    if (dpi >= m.step && dpi <= m.max && (dpi - m.base) % m.step === 0) {
+      return { b0: (dpi - m.base) / m.step - 1, mode: m.mode };
+    }
+  }
+  return null;
+}
+
+// Legacy single-byte helpers (stage codes 0..255 with mode 0). Kept for
+// compatibility; prefer dpiStageToValue/dpiValueToStage.
 function dpiCodeToValue(code) {
   return (code + 1) * 50;
 }
-/**
- * Encode a DPI value to a stage code byte. The firmware stores an 8-bit code,
- * so values above 12800 WRAP: code = (DPI/50 - 1) mod 256. Verified: 24000 ->
- * (479) mod 256 = 223 -> displays 11200. Returns 0..255.
- */
 function dpiValueToCode(dpi) {
-  const raw = Math.round(dpi / 50) - 1;
-  return ((raw % 256) + 256) % 256;
+  const s = dpiValueToStage(dpi);
+  return s ? s.b0 : null;
 }
 /** Decode the polling-rate byte at 0x00 to Hz: value * 125. */
 function pollByteToHz(v) {
@@ -239,20 +278,21 @@ function parseConfig(blob) {
   // 0x00 = polling rate (Hz/125), verified by the 4000->2000 diff.
   cfg.pollingHz = pollByteToHz(field8(0x00, 8));
   cfg.buttonCount = field8(0x02, 6);
-  // 0x04 = high-DPI flag (0 normally; a grade index only for the special >12800
-  // stage-6 value). Does NOT change the displayed stage values.
-  cfg.dpiHighFlag = field8(0x04, 0);
+  // 0x04 = auxiliary byte (0 on all firmware <= 25600; was 05 in one early
+  // 42000-era dump — see header notes. Not part of the stage encoding.)
+  cfg.aux04 = field8(0x04, 0);
   cfg.dpiGrade = field8(0xa9, 8);
 
-  // DPI stages: ALL SIX records (0x0C..0x23) are real stages with the same
-  // (code+1)*50 encoding. High values wrap mod 256 in the 8-bit code (the
-  // firmware stores code = (DPI/50 - 1) mod 256), so a stored code always
-  // decodes to what the device displays.
+  // DPI stages: ALL SIX records (0x0C..0x23) are real stages. Record =
+  // {code, code, mode, check}; mode selects the range (0x00: 50..12800 step 50,
+  // 0x44: 12850..25600 step 50, 0x55: 25700..51200 step 100). Verified against
+  // 13 controlled official-software dumps — decode always reproduces the value
+  // the official software shows.
   for (let k = 0; k < DPI_STAGE_COUNT; k++) {
     const rec = readRec(DPI_BASE + k * 4);
     if (rec) {
-      cfg.dpiStageRaw.push({ code: rec.b0, check: rec.check });
-      cfg.dpiStages.push(dpiCodeToValue(rec.b0));
+      cfg.dpiStageRaw.push({ code: rec.b0, mode: rec.b2, check: rec.check });
+      cfg.dpiStages.push(dpiStageToValue(rec.b0, rec.b2));
     } else {
       cfg.dpiStageRaw.push(null);
       cfg.dpiStages.push(null);
@@ -319,6 +359,9 @@ module.exports = {
   DPI_LED_BASE,
   BUTTON_BASE,
   DPI_GRADE_TABLE,
+  DPI_MODES,
+  dpiStageToValue,
+  dpiValueToStage,
   dpiCodeToValue,
   dpiValueToCode,
   pollByteToHz,

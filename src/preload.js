@@ -5,6 +5,7 @@
 'use strict';
 
 const { contextBridge, ipcRenderer } = require('electron');
+const proto = require('../src/protocol');
 
 contextBridge.exposeInMainWorld('attackshark', {
   connect: (opts) => ipcRenderer.invoke('as:connect', opts),
@@ -19,4 +20,7 @@ contextBridge.exposeInMainWorld('attackshark', {
   onLog: (cb) => {
     ipcRenderer.on('as:log', (_evt, entry) => cb(entry));
   },
+  // Pure protocol helpers (no I/O) for the renderer: encode a DPI value to a
+  // stage record {b0, mode} or null if not encodable.
+  dpiValueToStage: (dpi) => proto.dpiValueToStage(dpi),
 });

@@ -22,7 +22,7 @@ const {
   parseConfig,
   checksum,
   valueCheck,
-  dpiValueToCode,
+  dpiValueToStage,
 } = require('./protocol');
 
 // ---------------------------------------------------------------------------
@@ -52,27 +52,31 @@ class MockDevice {
   _seedConfig() {
     // Mirror the CONFIRMED layout (see protocol.js parseConfig), validated
     // against Jamie's real-hardware A/B flash diffs:
-    //   0x00 polling rate = Hz/125 (+check), 0x02 button_count, 0x04 profile,
-    //   0x0C 6 x DPI stage records {code, code, 0, check}, DPI=(code+1)*50,
+    //   0x00 polling rate = Hz/125 (+check), 0x02 button_count,
+    //   0x0C 6 x DPI stage records {code, code, mode, check} with mode-byte
+    //       ranges (0x00: 50..12800 step 50, 0x44: 12850..25600 step 50,
+    //       0x55: 25700..51200 step 100),
     //   0x2C 8 x DPI-LED colour records {R,G,B,check},
     //   0x60 button/action records {type, code, arg, check},
     //   0xA0 LED bar (6 bytes + check), 0xA9 dpi grade.
     this.flash[0x00] = 8; // polling: 1000 Hz / 125 = 8
     this.flash[0x01] = valueCheck(8);
     this._setField8(0x02, 6); // button count
-    this.flash[0x04] = 0; // DPI grade index: 0 = normal encoding
+    this.flash[0x04] = 0; // auxiliary byte (0 on firmware <= 25600)
     this.flash[0x05] = valueCheck(0);
     this._setField8(0x06, 0);
     this._setField8(0xa9, 8); // dpi grade
-    // 6 DPI stage records @ 0x0C, stride 4: {code, code, 0, check}
+    // 6 DPI stage records @ 0x0C, stride 4: {code, code, mode, check}
     const stageDpis = [1000, 2400, 3200, 5600, 8000, 12800];
     stageDpis.forEach((dpi, k) => {
       const i = 0x0c + k * 4;
-      const code = dpiValueToCode(dpi);
+      const s = dpiValueToStage(dpi);
+      const code = s ? s.b0 : 0;
+      const mode = s ? s.mode : 0;
       this.flash[i] = code;
       this.flash[i + 1] = code; // code duplicated
-      this.flash[i + 2] = 0;
-      this.flash[i + 3] = valueCheck((code + code) & 0xff);
+      this.flash[i + 2] = mode; // range selector
+      this.flash[i + 3] = valueCheck((code + code + mode) & 0xff);
     });
     // 8 DPI-LED colour records @ 0x2C, stride 4: {R,G,B, 0x55-sum}
     const ledColors = [

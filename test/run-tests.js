@@ -141,13 +141,14 @@ function buildBlob() {
   };
   put8(0x00, proto.pollHzToByte(1000)); // polling rate = Hz/125
   put8(0x02, 6);
-  put8(0x04, 0); // DPI grade index: 0 = normal (code+1)*50 encoding
+  put8(0x04, 0); // auxiliary byte (0 on firmware <= 25600)
   put8(0x06, 0);
   put8(0xa9, 8);
-  // 6 DPI stage records @ 0x0C, stride 4: {code, code, 0, check} — code duplicated
+  // 6 DPI stage records @ 0x0C, stride 4: {code, code, mode, check} — code
+  // duplicated, mode selects the range (0x00: 50..12800 step 50, ...)
   [1000, 2400, 3200, 5600, 8000, 12800].forEach((dpi, k) => {
-    const code = proto.dpiValueToCode(dpi);
-    putRec(0x0c + k * 4, code, code, 0);
+    const s = proto.dpiValueToStage(dpi);
+    putRec(0x0c + k * 4, s.b0, s.b0, s.mode);
   });
   // 8 DPI-LED colour records @ 0x2C, stride 4: {R,G,B,check}
   const cols = [
@@ -168,7 +169,7 @@ test('parseConfig reads polling + scalars + 6 DPI stages + DPI LEDs + buttons + 
   const cfg = proto.parseConfig(buildBlob());
   assert.strictEqual(cfg.pollingHz, 1000);
   assert.strictEqual(cfg.buttonCount, 6);
-  assert.strictEqual(cfg.dpiHighFlag, 0);
+  assert.strictEqual(cfg.aux04, 0);
   assert.strictEqual(cfg.dpiGrade, 8);
   assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
   assert.strictEqual(cfg.dpiLeds.length, 8);
@@ -180,40 +181,59 @@ test('parseConfig reads polling + scalars + 6 DPI stages + DPI LEDs + buttons + 
   assert.deepStrictEqual(cfg.buttons[0], { type: 1, code: 1, arg: 0, check: proto.valueCheck(2) });
   assert.deepStrictEqual(cfg.ledBar, [0xff, 0x00, 0x00, 0x00, 0xff, 0x00]);
 });
-test('dpi code<->value round-trips (8-bit wrap for high values)', () => {
-  for (const dpi of [1000, 2400, 3200, 5600, 8000, 12800]) {
-    assert.strictEqual(proto.dpiCodeToValue(proto.dpiValueToCode(dpi)), dpi);
+test('DPI stage encoding: mode-byte ranges, verified vs Jamie\'s official-software dumps', () => {
+  // Jamie's controlled dumps (2026-12-25): slot-6 record bytes {code,code,mode}
+  // for each DPI value set in the official software, and the value it showed.
+  // Record form: {code, code, mode, check=(0x55-(code+code+mode))&0xff}.
+  const vectors = [
+    { rec: [0x00, 0x00, 0x00, 0x55], dpi: 50 },
+    { rec: [0xff, 0xff, 0x00, 0x57], dpi: 12800 },
+    { rec: [0x00, 0x00, 0x44, 0x11], dpi: 12850 },
+    { rec: [0xdf, 0xdf, 0x44, 0x53], dpi: 24000 },
+    { rec: [0xff, 0xff, 0x44, 0x13], dpi: 25600 },
+    { rec: [0x7f, 0x7f, 0x55, 0x02], dpi: 38400 },
+    { rec: [0xa3, 0xa3, 0x55, 0xba], dpi: 42000 },
+    { rec: [0x47, 0x47, 0x00, 0xc7], dpi: 3600 },
+  ];
+  for (const v of vectors) {
+    // decode
+    const got = proto.dpiStageToValue(v.rec[0], v.rec[2]);
+    assert.strictEqual(got, v.dpi, `decode ${v.rec.join(' ')} should be ${v.dpi}, got ${got}`);
+    // checksum of the record must match
+    const ck = proto.valueCheck((v.rec[0] + v.rec[1] + v.rec[2]) & 0xff);
+    assert.strictEqual(ck, v.rec[3], `check of ${v.rec.join(' ')}`);
+    // encode round-trip
+    const s = proto.dpiValueToStage(v.dpi);
+    assert.ok(s, `encode ${v.dpi}`);
+    assert.strictEqual(s.b0, v.rec[0], `code for ${v.dpi}`);
+    assert.strictEqual(s.mode, v.rec[2], `mode for ${v.dpi}`);
   }
-  // High values WRAP mod 256 in the 8-bit code (verified vs Jamie's dumps):
-  // 24000 -> (479) mod 256 = 223 -> displays 11200.
-  assert.strictEqual(proto.dpiValueToCode(24000), 223);
-  assert.strictEqual(proto.dpiCodeToValue(223), 11200);
+  // Off-range / off-step values are rejected.
+  assert.strictEqual(proto.dpiValueToStage(42001), null);
+  assert.strictEqual(proto.dpiValueToStage(26050), null);
+  assert.strictEqual(proto.dpiValueToStage(0), null);
 });
 test('polling Hz<->byte round-trips', () => {
   for (const hz of [125, 250, 500, 1000, 2000, 4000, 8000]) {
     assert.strictEqual(proto.pollByteToHz(proto.pollHzToByte(hz)), hz);
   }
 });
-test('stage 6 is a real stage: same (code+1)*50 encoding, 0x04 is a high-DPI flag', () => {
-  // Jamie's real 42000 dump: 0x04=05 (high-DPI flag), stage-6 record = a3 a3 55
-  // which decodes to (0xa3+1)*50 = 8200 — the value the device DISPLAYS. The
-  // 0x04 flag does NOT change the displayed stage value.
+test('stage records decode through parseConfig with mode bytes', () => {
+  // Blob with slot 6 = 42000 (a3 a3 55), 0x04 = 0 — decode must yield 42000.
   const blob = Buffer.alloc(0xd8);
   blob[0x00] = 0x10; blob[0x01] = proto.valueCheck(0x10); // 2000 Hz
   blob[0x02] = 6; blob[0x03] = proto.valueCheck(6);
-  blob[0x04] = 0x05; blob[0x05] = proto.valueCheck(0x05); // high-DPI flag
+  blob[0x04] = 0x00; blob[0x05] = proto.valueCheck(0x00);
   [1000, 2400, 3200, 5600, 8000].forEach((dpi, k) => {
-    const code = proto.dpiValueToCode(dpi);
+    const s = proto.dpiValueToStage(dpi);
     const i = 0x0c + k * 4;
-    blob[i] = code; blob[i + 1] = code; blob[i + 2] = 0;
-    blob[i + 3] = proto.valueCheck((code + code) & 0xff);
+    blob[i] = s.b0; blob[i + 1] = s.b0; blob[i + 2] = s.mode;
+    blob[i + 3] = proto.valueCheck((s.b0 + s.b0 + s.mode) & 0xff);
   });
-  // stage 6 record a3 a3 55 -> (0xa3+1)*50 = 8200 (what the device shows)
   blob[0x20] = 0xa3; blob[0x21] = 0xa3; blob[0x22] = 0x55;
   blob[0x23] = proto.valueCheck((0xa3 + 0xa3 + 0x55) & 0xff);
   const cfg = proto.parseConfig(blob);
-  assert.strictEqual(cfg.dpiHighFlag, 5);
-  assert.strictEqual(cfg.dpiStages[5], 8200, 'stage 6 decodes to (code+1)*50 = 8200');
+  assert.strictEqual(cfg.dpiStages[5], 42000, 'stage 6 decodes to 42000 (mode 0x55)');
   assert.strictEqual(cfg.dpiStages[0], 1000);
 });
 test('parseConfig falls back to defaults on corrupted field', () => {
