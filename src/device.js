@@ -60,7 +60,8 @@ class MockDevice {
     this.flash[0x00] = 8; // polling: 1000 Hz / 125 = 8
     this.flash[0x01] = valueCheck(8);
     this._setField8(0x02, 6); // button count
-    this._setField8(0x04, 2); // current profile index
+    this.flash[0x04] = 0; // DPI grade index: 0 = normal encoding
+    this.flash[0x05] = valueCheck(0);
     this._setField8(0x06, 0);
     this._setField8(0xa9, 8); // dpi grade
     // 6 DPI stage records @ 0x0C, stride 4: {code, code, 0, check}

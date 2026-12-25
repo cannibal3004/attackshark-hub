@@ -154,13 +154,17 @@ function parseFrame(frame) {
  *        verified: 4000Hz->0x20(32), 2000Hz->0x10(16). NOT device_id (an
  *        earlier misreading); it changes with the polling-rate setting.
  *   0x02 button_count (byte + check)
- *   0x04 profile_index (byte + check)
+ *   0x04 DPI grade index (byte + check). 0 = stages use the normal
+ *        (code+1)*50 encoding. Non-zero = a high-DPI grade is selected and the
+ *        stage values come from the vendor DPIGrade table (Config.ini:
+ *        [1200,2400,3200,5600,8000,42000,6000,8000]); verified: setting stage 6
+ *        to 42000 wrote 0x04=05 (= DPIGrade[5] = 42000) and turned the stage-6
+ *        record into a marker (a3 a3 55) instead of a (code+1)*50 value.
  *   0x06 (byte + check; unused / zero on this firmware)
  *   0x0C 6 x DPI stage records, stride 4: {code, code, 0, check}
- *        DPI = (code + 1) * 50. The code byte is DUPLICATED in bytes 0 and 1,
- *        and the check is (0x55 - (code + code + 0)) & 0xff.
- *        verified: 1000->code 0x13 (13 13 00 2f), 1600->code 0x1f (1f 1f 00 17).
- *        The 42000 stage is an outlier (8-bit code maxes at 12800).
+ *        Normal stages: DPI = (code + 1) * 50, code duplicated in bytes 0+1,
+ *        check = (0x55 - (code+code)) & 0xff. Verified: 1000->13 13 00 2f,
+ *        1600->1f 1f 00 17. Stage 6 (>12800) is grade-indexed via 0x04.
  *   0x2C 8 x DPI-LED colour records, stride 4: {R, G, B, 0x55-sum check}
  *        (verified: red/green/blue/yellow/cyan/magenta match the software)
  *   0x60 button/action records, stride 4: {type, code, arg, 0x55-sum check}
@@ -175,6 +179,10 @@ function parseFrame(frame) {
 const DPI_BASE = 0x0c; // 6 DPI stage records, stride 4
 const DPI_LED_BASE = 0x2c; // 8 DPI-LED colour records, stride 4
 const BUTTON_BASE = 0x60; // button/action records, stride 4
+
+// Vendor DPI grade table (Config.ini DPIGrade). Used when 0x04 (grade index)
+// is non-zero: the high-DPI stage value is DPIGrade[index], not (code+1)*50.
+const DPI_GRADE_TABLE = [1200, 2400, 3200, 5600, 8000, 42000, 6000, 8000];
 
 /** Decode a DPI stage code byte to a DPI value: (code + 1) * 50. */
 function dpiCodeToValue(code) {
@@ -224,16 +232,30 @@ function parseConfig(blob) {
   // 0x00 = polling rate (Hz/125), verified by the 4000->2000 diff.
   cfg.pollingHz = pollByteToHz(field8(0x00, 8));
   cfg.buttonCount = field8(0x02, 6);
-  cfg.profileIndex = field8(0x04, 2);
+  // 0x04 = DPI grade index. 0 = normal (code+1)*50 encoding; non-zero = a
+  // high-DPI grade is selected (value from DPI_GRADE_TABLE). Verified: setting
+  // stage 6 to 42000 wrote 0x04=05 (= DPIGrade[5]).
+  cfg.dpiGradeIndex = field8(0x04, 0);
   cfg.dpiGrade = field8(0xa9, 8);
 
   // DPI stages: 6 records at 0x0C, stride 4 {code, code, 0, check}.
-  // DPI = (code + 1) * 50. Read code from byte 0 (byte 1 duplicates it).
+  // Normal stages: DPI = (code + 1) * 50. When a grade index is set (0x04 != 0)
+  // the high-DPI stage(s) take their value from DPI_GRADE_TABLE instead.
+  const gradeDpi =
+    cfg.dpiGradeIndex > 0 && cfg.dpiGradeIndex < DPI_GRADE_TABLE.length
+      ? DPI_GRADE_TABLE[cfg.dpiGradeIndex]
+      : null;
   for (let k = 0; k < 6; k++) {
     const rec = readRec(DPI_BASE + k * 4);
     if (rec) {
       cfg.dpiStageRaw.push({ code: rec.b0, check: rec.check });
-      cfg.dpiStages.push(dpiCodeToValue(rec.b0));
+      // The last stage (k === 5) is the high-DPI slot: if a grade index is
+      // active, use the table value; otherwise the normal (code+1)*50.
+      if (k === 5 && gradeDpi != null) {
+        cfg.dpiStages.push(gradeDpi);
+      } else {
+        cfg.dpiStages.push(dpiCodeToValue(rec.b0));
+      }
     } else {
       cfg.dpiStageRaw.push(null);
       cfg.dpiStages.push(null);
@@ -298,6 +320,7 @@ module.exports = {
   DPI_BASE,
   DPI_LED_BASE,
   BUTTON_BASE,
+  DPI_GRADE_TABLE,
   dpiCodeToValue,
   dpiValueToCode,
   pollByteToHz,

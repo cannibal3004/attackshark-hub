@@ -141,7 +141,7 @@ function buildBlob() {
   };
   put8(0x00, proto.pollHzToByte(1000)); // polling rate = Hz/125
   put8(0x02, 6);
-  put8(0x04, 2);
+  put8(0x04, 0); // DPI grade index: 0 = normal (code+1)*50 encoding
   put8(0x06, 0);
   put8(0xa9, 8);
   // 6 DPI stage records @ 0x0C, stride 4: {code, code, 0, check} — code duplicated
@@ -168,7 +168,7 @@ test('parseConfig reads polling + scalars + 6 DPI stages + DPI LEDs + buttons + 
   const cfg = proto.parseConfig(buildBlob());
   assert.strictEqual(cfg.pollingHz, 1000);
   assert.strictEqual(cfg.buttonCount, 6);
-  assert.strictEqual(cfg.profileIndex, 2);
+  assert.strictEqual(cfg.dpiGradeIndex, 0);
   assert.strictEqual(cfg.dpiGrade, 8);
   assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
   assert.strictEqual(cfg.dpiLeds.length, 8);
@@ -191,6 +191,28 @@ test('polling Hz<->byte round-trips', () => {
   for (const hz of [125, 250, 500, 1000, 2000, 4000, 8000]) {
     assert.strictEqual(proto.pollByteToHz(proto.pollHzToByte(hz)), hz);
   }
+});
+test('high-DPI grade index: 0x04 selects DPI_GRADE_TABLE value for stage 6', () => {
+  // Jamie's real 42000 dump: 0x04=05 -> DPI_GRADE_TABLE[5]=42000, and the
+  // stage-6 record becomes a marker (a3 a3 55) rather than a (code+1)*50 value.
+  const blob = Buffer.alloc(0xd8);
+  blob[0x00] = 0x10; blob[0x01] = proto.valueCheck(0x10); // 2000 Hz
+  blob[0x02] = 6; blob[0x03] = proto.valueCheck(6);
+  blob[0x04] = 0x05; blob[0x05] = proto.valueCheck(0x05); // grade index 5
+  // stages 1-5 normal: 1000,2400,3200,5600,8000
+  [1000, 2400, 3200, 5600, 8000].forEach((dpi, k) => {
+    const code = proto.dpiValueToCode(dpi);
+    const i = 0x0c + k * 4;
+    blob[i] = code; blob[i + 1] = code; blob[i + 2] = 0;
+    blob[i + 3] = proto.valueCheck((code + code) & 0xff);
+  });
+  // stage 6 marker record (value comes from the grade table, not the code)
+  blob[0x20] = 0xa3; blob[0x21] = 0xa3; blob[0x22] = 0x55;
+  blob[0x23] = proto.valueCheck((0xa3 + 0xa3 + 0x55) & 0xff);
+  const cfg = proto.parseConfig(blob);
+  assert.strictEqual(cfg.dpiGradeIndex, 5);
+  assert.strictEqual(cfg.dpiStages[5], 42000, 'stage 6 should be 42000 from the grade table');
+  assert.strictEqual(cfg.dpiStages[0], 1000);
 });
 test('parseConfig falls back to defaults on corrupted field', () => {
   const blob = buildBlob();

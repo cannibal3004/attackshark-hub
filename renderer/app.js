@@ -155,9 +155,11 @@ function renderDpi() {
   const stages = config.dpiStages || [];
   const note = $('#dpi-grade-note');
   if (note) {
+    const gradeIdx = config.dpiGradeIndex != null ? config.dpiGradeIndex : 0;
     note.textContent =
-      `grade ${config.dpiGrade != null ? config.dpiGrade : '—'} · ` +
-      `stages: ${stages.filter((v) => v != null).join(', ') || '(none read)'}`;
+      `grade ${config.dpiGrade != null ? config.dpiGrade : '—'}` +
+      (gradeIdx ? ` · high-DPI grade index ${gradeIdx}` : '') +
+      ` · stages: ${stages.filter((v) => v != null).join(', ') || '(none read)'}`;
   }
   // Fill up to 6 stage inputs (the HTML has 4; extend dynamically if needed).
   for (let i = 0; i < 6; i++) {
