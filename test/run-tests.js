@@ -390,16 +390,24 @@ console.log('\n== MockDevice end-to-end ==');
     assert.strictEqual(v.minor, 3);
     await mgr.close();
   });
-  await atest('mock: writeFlash then readConfig reflects change', async () => {
+  await atest('mock: writeField (polling) then readConfig reflects change', async () => {
     const mgr = await ConnectionManager.openMock();
-    // Change DPI stage 1 from 1000 to 1600: write a stage record {code,code,0,check}
-    // at 0x0C. code = (1600/50)-1 = 31; check = 0x55 - (code+code+0).
-    const code = 31;
-    const region = Buffer.from([code, code, 0, (0x55 - (code + code)) & 0xff]);
-    const ok = await mgr.writeFlash(0x0c, region);
-    assert.ok(ok, 'writeFlash returned ok');
+    // Change polling rate from 1000Hz (0x08) to 2000Hz (0x10) via the vendor
+    // field-write path (field 0 = polling). The mock maps field 0 -> blob 0x00.
+    const ok = await mgr.writeField(0x00, Buffer.from([0x10, 0x55 - 0x10]));
+    assert.ok(ok, 'writeField returned ok');
     const cfg = await mgr.readConfig();
-    assert.strictEqual(cfg.dpiStages[0], 1600, 'DPI stage 0 updated to 1600');
+    assert.strictEqual(cfg.pollingHz, 2000, 'polling updated to 2000Hz');
+    await mgr.close();
+  });
+  await atest('mock: writeField to unknown index is ignored (no change)', async () => {
+    const mgr = await ConnectionManager.openMock();
+    const before = await mgr.readFlash(0x00, 2);
+    // Field 0xff is not in the vendor field map -> device ignores it.
+    const ok = await mgr.writeField(0xff, Buffer.from([0xaa, 0x55 - 0xaa]));
+    assert.ok(ok, 'writeField still acks');
+    const after = await mgr.readFlash(0x00, 2);
+    assert.ok(before.equals(after), 'unknown field index did not change flash');
     await mgr.close();
   });
   await atest('mock: setProfile acks', async () => {

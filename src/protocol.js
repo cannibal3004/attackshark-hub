@@ -133,6 +133,46 @@ function buildSimpleCommand(cmd, arg = null, longRange = false) {
   return f;
 }
 
+/**
+ * VENDOR FIELD-WRITE frame (cmd 0x07) — the REAL write path.
+ *
+ * Discovered by decompiling the vendor's ProtocolDataUpdate (FUN_180007ea0)
+ * and ProtocolDataCompareUpdate (FUN_18000a110) in HIDUsb.dll. The vendor does
+ * NOT write to raw flash addresses; it writes to NAMED FIELDS by index:
+ *
+ *   [0]=0x08 [1]=0x07 [2]=0x00 [3]=0x00 [4]=FIELD_IDX [5]=LEN
+ *   [6..]=DATA [16]=checksum
+ *
+ * frame[4] is a FIELD INDEX (not an address low byte). The device firmware
+ * maps each field index to its own internal config slot. Unknown indices are
+ * silently ignored (the frame is echoed back but nothing changes) — this is
+ * exactly why our earlier raw-address write (addr at [3..4]) failed on real
+ * hardware: 0x06 is not a valid field index.
+ *
+ * Valid field indices (from ProtocolDataUpdate, with their data lengths):
+ *   0x00 polling rate (2)      0x02 DPI stage count (2)   0x04 aux (2)
+ *   0x06..0x0a unused (2)      0x4c/0x4e/0x50 field (2)   0x52 field (7)
+ *   0xa0 LED bar (2)           0xa7 LED bar mode (4)      0xa9 dpi grade (2)
+ *   0xab..0xbf fields (2)      0xc1/0xc3/0xc8/0xcd fields (5)   0xd2 field (4)
+ *
+ * `data` is the field payload (value + check bytes for 2-byte fields).
+ * `longRange` ORs 0x80 into the length byte, matching the vendor's
+ * DAT_18002b531 long-range mode.
+ */
+function buildFieldWrite(fieldIdx, data, longRange = false) {
+  const f = Buffer.alloc(FRAME_LEN);
+  f[0] = REPORT_ID;
+  f[1] = CMD.FLASH_WRITE; // 0x07
+  f[2] = 0x00;
+  f[3] = 0x00; // vendor always puts 0 here (NOT an address)
+  f[4] = fieldIdx & 0xff; // FIELD INDEX
+  const ln = Math.min(data.length, 10);
+  f[5] = longRange ? ln | CMD_FLAG_LONG_RANGE : ln;
+  data.copy(f, 6, 0, ln);
+  f[16] = checksum(f.subarray(0, 16));
+  return f;
+}
+
 /** Parse a 17-byte response frame; returns null if invalid. */
 function parseFrame(frame) {
   if (!frameValid(frame)) return null;
@@ -377,6 +417,7 @@ module.exports = {
   valueCheck,
   frameValid,
   buildFlashFrame,
+  buildFieldWrite,
   buildSimpleCommand,
   parseFrame,
   parseConfig,

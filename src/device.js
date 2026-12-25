@@ -17,6 +17,7 @@ const {
   CMD,
   FRAME_LEN,
   buildFlashFrame,
+  buildFieldWrite,
   buildSimpleCommand,
   parseFrame,
   parseConfig,
@@ -42,6 +43,46 @@ class MockDevice {
     this.online = true;
     this.profile = 0;
     this._seedConfig();
+  }
+
+  /**
+   * Vendor field-index -> blob-offset map (from ProtocolDataUpdate decompile).
+   * Field indices NOT in this table are silently ignored by the real device
+   * (frame echoed, no flash change) — this is why a raw-address write failed.
+   * Only the fields the self-test and UI actually write are mapped; the rest
+   * are listed for completeness but the mock only needs field 0 (polling).
+   */
+  static get FIELD_MAP() {
+    return {
+      0x00: 0x00, // polling rate
+      0x02: 0x02, // DPI stage count
+      0x04: 0x04, // aux
+      0x06: 0x06, // unused
+      0x08: 0x08, // unused
+      0x0a: 0x0a, // unused
+      0x4c: 0x4c, // field
+      0x4e: 0x4e, // field
+      0x50: 0x50, // field
+      0x52: 0x52, // field (len 7)
+      0xa0: 0xa0, // LED bar
+      0xa7: 0xa7, // LED bar mode
+      0xa9: 0xa9, // dpi grade
+      0xab: 0xab,
+      0xad: 0xad,
+      0xaf: 0xaf,
+      0xb1: 0xb1,
+      0xb3: 0xb3,
+      0xb5: 0xb5,
+      0xb7: 0xb7,
+      0xb9: 0xb9,
+      0xbd: 0xbd,
+      0xbf: 0xbf,
+      0xc1: 0xc1,
+      0xc3: 0xc3,
+      0xc8: 0xc8,
+      0xcd: 0xcd,
+      0xd2: 0xd2,
+    };
   }
 
   _setField8(addr, v) {
@@ -152,13 +193,27 @@ class MockDevice {
         break;
       }
       case CMD.FLASH_WRITE: {
-        const addr = (frame[3] << 8) | frame[4];
+        // VENDOR FIELD-WRITE framing (confirmed via ProtocolDataUpdate decompile):
+        //   frame[3]=0x00 (always), frame[4]=FIELD INDEX, frame[5]=len, frame[6..]=data
+        // The real device maps each field index to an internal config slot.
+        // Unknown indices are ignored (echoed back, no change) — this is why a
+        // raw address write failed on real hardware.
+        //
+        // The mock simulates the KNOWN field-index -> blob-offset mapping from
+        // ProtocolDataUpdate. Field indices not in the table are ignored.
+        const fieldIdx = frame[4];
         const len = frame[5] & 0x0f;
-        frame.copy(this.flash, addr, 6, 6 + len);
+        const data = frame.subarray(6, 6 + len);
+        const addr = MockDevice.FIELD_MAP[fieldIdx];
         resp[1] = CMD.FLASH_WRITE;
         resp[3] = frame[3];
-        resp[4] = frame[4];
+        resp[4] = fieldIdx;
         resp[5] = len;
+        if (addr !== undefined) {
+          data.copy(this.flash, addr, 0, len);
+        }
+        // Unknown field index: echo the frame but change nothing (matches the
+        // real device's silent-ignore behaviour).
         break;
       }
       default:
@@ -633,9 +688,29 @@ class ConnectionManager {
   }
 
   /**
-   * Write `data` at `addr` and read it back; returns { written, readback,
+   * VENDOR FIELD-WRITE (cmd 0x07) — the REAL write path.
+   *
+   * Discovered by decompiling the vendor's ProtocolDataUpdate (FUN_180007ea0):
+   * the vendor writes to NAMED FIELDS by index, NOT to raw flash addresses:
+   *   [0]=0x08 [1]=0x07 [2]=0x00 [3]=0x00 [4]=FIELD_IDX [5]=LEN [6..]=DATA
+   * frame[4] is a field index; the firmware maps it to an internal config slot.
+   * Unknown indices are silently ignored (frame echoed, nothing changes).
+   *
+   * `data` is the field payload (value + check bytes for 2-byte fields).
+   */
+  async writeField(fieldIdx, data, longRange = false) {
+    const resp = await this._transact(buildFieldWrite(fieldIdx, data, longRange));
+    return !!resp;
+  }
+
+  /**
+   * Write `data` to flash at `addr` and read it back; returns { written, readback,
    * match }. The readback is the ground truth — the write ACK alone proves
    * nothing about whether flash was actually programmed.
+   *
+   * NOTE: this uses the RAW-address framing (buildFlashFrame), which the real
+   * device IGNORES (it expects field-index framing). Kept for the MockDevice
+   * and for the old open-source-style path; prefer writeField for real HW.
    */
   async writeVerify(addr, data) {
     const written = await this.writeFlash(addr, data);
@@ -646,77 +721,86 @@ class ConnectionManager {
   }
 
   /**
-   * GUARDED FLASH-WRITE SELF-TEST (cmd 0x07 verification).
+   * GUARDED FIELD-WRITE SELF-TEST (cmd 0x07 verification, vendor framing).
+   *
+   * The real device ignores raw-address writes (cmd 0x07 with an address at
+   * [3..4]) — it expects a FIELD INDEX at frame[4]. This test uses the vendor's
+   * field-write framing on field 0 (polling rate), which is a harmless setting
+   * we can safely change and restore.
    *
    * Writes back unchanged bytes prove NOTHING — a silently-ignored write looks
-   * identical. So the test writes a CHANGED value, confirms the readback
+   * identical. So the test writes a CHANGED polling value, confirms the readback
    * changed, then RESTORES the original and confirms the readback matches.
    *
-   * Target: flash byte 0x06, the one field analysis shows is unused/zero on
-   * this firmware across every dump — so even a power-loss mid-test cannot
-   * corrupt a real setting. Steps:
-   *   1. read original byte(s)          -> baseline
-   *   2. write pattern (original^0xFF) -> readback must DIFFER from baseline
-   *   3. write original back            -> readback must EQUAL baseline
-   * Returns { ok, steps, error }. Every step's data is logged for the Debug
-   * tab so Jamie can see exactly what the device did.
+   * Steps:
+   *   1. read current polling byte (field 0, blob 0x00)   -> baseline
+   *   2. write field 0 with a DIFFERENT value            -> readback must DIFFER
+   *   3. write field 0 back to the original value         -> readback must EQUAL
+   * Returns { ok, steps, error }. Every step is bus-logged for the Debug tab.
    */
   async flashSelfTest() {
-    const ADDR = 0x06;
-    const LEN = 2; // 0x06..0x07 (value + check byte); both unused on this fw
+    const FIELD = 0x00; // polling rate (blob offset 0x00)
     const steps = [];
     const step = (name, detail, ok) => {
       steps.push({ name, detail, ok });
       busLog('wtest', `step "${name}": ${detail} -> ${ok ? 'OK' : 'FAIL'}`);
     };
     try {
-      // 1. Baseline read.
-      const base = await this.readFlash(ADDR, LEN);
-      if (base.length < LEN) {
-        step('baseline-read', `short read (${base.length}/${LEN} bytes)`, false);
+      // 1. Baseline: read the current polling byte + check.
+      const base = await this.readFlash(0x00, 2);
+      if (base.length < 2) {
+        step('baseline-read', `short read (${base.length}/2 bytes)`, false);
         return { ok: false, steps, error: 'baseline read failed — is the device connected?' };
       }
-      step('baseline-read', `0x06..0x07 = ${base.toString('hex')}`, true);
+      const baseVal = base[0];
+      const baseHz = baseVal * 125;
+      step('baseline-read', `polling field 0 = 0x${baseVal.toString(16).padStart(2, '0')} (${baseHz} Hz)`, true);
 
-      // 2. Write a changed pattern and verify the readback differs.
-      const pattern = Buffer.from(base);
-      for (let i = 0; i < LEN; i++) pattern[i] ^= 0xff;
-      const w1 = await this.writeVerify(ADDR, pattern);
+      // 2. Write a DIFFERENT polling value. Pick a valid alternate: if current
+      // is 1000Hz (0x08), switch to 2000Hz (0x10); else switch to 1000Hz.
+      const altVal = baseVal === 0x10 ? 0x08 : 0x10;
+      const altData = Buffer.from([altVal, valueCheck(altVal)]);
+      const w1 = await this.writeField(FIELD, altData);
+      const rb1 = await this.readFlash(0x00, 2);
+      const changed = rb1.length >= 1 && rb1[0] === altVal;
       step(
         'write-changed',
-        `wrote ${pattern.toString('hex')} -> readback ${w1.readback.toString('hex')} ` +
-          `(ack=${w1.written ? 'yes' : 'no'})`,
-        w1.match
+        `wrote field 0 = 0x${altVal.toString(16).padStart(2, '0')} (${altVal * 125} Hz) -> ` +
+          `readback 0x${rb1.length >= 1 ? rb1[0].toString(16).padStart(2, '0') : '??'} ` +
+          `(ack=${w1 ? 'yes' : 'no'})`,
+        changed
       );
-      if (!w1.match) {
+      if (!changed) {
         return {
           ok: false,
           steps,
           error:
-            'flash write NOT confirmed: the readback did not match the written ' +
-            'pattern. Either cmd 0x07 is ignored by this firmware/interface, or ' +
-            'the write needs a different framing. Nothing was restored because ' +
-            'nothing changed — your settings are untouched.',
+            'field write NOT confirmed: the readback did not change. Either the ' +
+            'device ignores cmd 0x07 on this interface, or field 0 is not writable. ' +
+            'Nothing was restored because nothing changed — your settings are untouched.',
         };
       }
 
-      // 3. Restore the original and verify.
-      const w2 = await this.writeVerify(ADDR, base);
+      // 3. Restore the original polling value and verify.
+      const restoreData = Buffer.from([baseVal, valueCheck(baseVal)]);
+      const w2 = await this.writeField(FIELD, restoreData);
+      const rb2 = await this.readFlash(0x00, 2);
+      const restored = rb2.length >= 1 && rb2[0] === baseVal;
       step(
         'restore-original',
-        `wrote ${base.toString('hex')} -> readback ${w2.readback.toString('hex')}`,
-        w2.match
+        `wrote field 0 = 0x${baseVal.toString(16).padStart(2, '0')} (${baseHz} Hz) -> ` +
+          `readback 0x${rb2.length >= 1 ? rb2[0].toString(16).padStart(2, '0') : '??'}`,
+        restored
       );
-      if (!w2.match) {
+      if (!restored) {
         return {
           ok: false,
           steps,
           error:
-            'WARNING: the test write was confirmed but the RESTORE did not ' +
-            `verify. Flash 0x06..0x07 may currently hold ${w2.readback.toString('hex')} ` +
-            `instead of ${base.toString('hex')}. This field is unused on this ` +
-            'firmware, so behaviour should be unaffected, but re-run the test ' +
-            'or set it via the official software.',
+            'WARNING: the test write was confirmed but the RESTORE did not verify. ' +
+            `Polling may currently be ${altVal * 125} Hz instead of ${baseHz} Hz. ` +
+            'This is a harmless setting, but re-run the test or set it via the ' +
+            'official software to be sure.',
         };
       }
       return { ok: true, steps, error: null };
