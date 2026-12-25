@@ -152,10 +152,27 @@ $('#btn-buttons-apply').addEventListener('click', async () => {
 // --- DPI ----------------------------------------------------------------------
 function renderDpi() {
   if (!config) return;
-  config.dpiStages.forEach((v, i) => {
+  // The old 4-stage model (0xC3 region) was WRONG for this firmware — that
+  // region is placeholder (00 00 80 3f x4). The vendor's ReadCurrentDPI reads
+  // a 3-byte record from flash 0x04. Show the grade + raw record bytes rather
+  // than a guessed number; only fill the stage inputs if plausible values exist.
+  const grade = config.dpiGrade != null ? config.dpiGrade : '—';
+  const raw = (config.dpiRaw || []).map((b) => b.toString(16).padStart(2, '0')).join(' ');
+  const note = $('#dpi-grade-note');
+  if (note) {
+    note.textContent =
+      `grade ${grade} · current-DPI record @0x04: ${raw || '(n/a)'}` +
+      (config.dpiStages && config.dpiStages.length
+        ? ` · legacy stages: ${config.dpiStages.join(', ')}`
+        : ' · (4-stage model not present on this firmware)');
+  }
+  for (let i = 0; i < 4; i++) {
     const el = $('#dpi-' + i);
-    if (el) el.value = v;
-  });
+    if (!el) continue;
+    const v = config.dpiStages && config.dpiStages[i];
+    el.value = v != null ? v : '';
+    el.placeholder = v != null ? '' : 'n/a';
+  }
 }
 
 $('#btn-dpi-apply').addEventListener('click', async () => {

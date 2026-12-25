@@ -185,15 +185,28 @@ function parseConfig(blob) {
   cfg.reportRate = field8(0x06, 0);
   cfg.dpiGrade = field8(0xa9, 8);
 
-  // DPI stages: the RE'd offsets (0xC3/0xC8/0xCD/0xD2) hold 4-byte values with
-  // a (0x55 - sum) check byte. NOTE: on the X11 Ultra (fw 3.3) these read as
-  // identical placeholder values (00 00 80 3f), so the real per-stage DPI may
-  // live elsewhere or be derived — DO NOT trust these numbers until confirmed
-  // against a Raw Flash capture (see the Raw flash tab). Read as raw LE-u32;
-  // no float interpretation (00 00 80 3f is NOT a useful float here).
+  // DPI: the vendor's UsbServer_ReadCurrentDPI is a flash-read of addr 0x04,
+  // len 3 (HIDUsb.dll @ 0x180012970, a thin wrapper around ReadFalshData).
+  // The old RE'd offsets (0xC3/0xC8/0xCD/0xD2) were WRONG — on real hardware
+  // that region is placeholder (00 00 80 3f x4). Read the 3-byte current-DPI
+  // record at 0x04 instead. The exact byte layout within those 3 bytes is not
+  // yet pinned (it may be a grade index, a sensor code, or a packed value), so
+  // expose the raw bytes AND a best-effort decoded value; Jamie's capture will
+  // confirm. We do NOT guess a single number here.
+  cfg.dpiRaw = blob.length >= 7 ? Array.from(blob.subarray(0x04, 0x07)) : [];
+  // Best-effort: if the 3 bytes look like a small grade index (0..255) use it,
+  // else leave the decoded value null and let the UI show the raw bytes.
+  if (cfg.dpiRaw.length === 3) {
+    const b0 = cfg.dpiRaw[0];
+    cfg.dpiDecoded = b0; // provisional; confirm against real capture
+  }
+  // Keep dpiStages populated from the (deprecated) 0xC3 region ONLY if it has
+  // plausible, non-placeholder values, so the UI does not show garbage. On the
+  // X11 Ultra it is placeholder, so dpiStages stays empty and the UI falls
+  // back to showing dpiRaw.
   for (const off of [0xc3, 0xc8, 0xcd, 0xd2]) {
     const v = field32(off);
-    if (v !== null) cfg.dpiStages.push(v);
+    if (v !== null && v >= 50 && v <= 26000) cfg.dpiStages.push(v);
   }
 
   // Button maps: 8 x (type, code, arg) + 1 check byte, primary @ 0x0C,
