@@ -91,7 +91,9 @@ function renderStatus(s) {
 
   const sel = $('#profile-select');
   sel.innerHTML = '';
-  const count = config ? config.buttonCount : 6;
+  // Profile count is not in the blob (profileIndex@0xA9 is the current
+  // profile, not a count); the official software shows a fixed list. Keep 6.
+  const count = 6;
   for (let i = 0; i < count; i++) {
     const o = document.createElement('option');
     o.value = i;
@@ -164,7 +166,9 @@ function renderDpi() {
     note.textContent =
       `stages: ${stages.filter((v) => v != null).join(', ') || '(none read)'}`;
   }
-  // Six stage inputs. The HTML has 4; create the 5th and 6th dynamically.
+  // Fill the 6 stage inputs. Values beyond the active stage count (0x02) stay
+  // stored but unused by the device — show them greyed with a note.
+  const activeCount = config.dpiStageCount != null ? config.dpiStageCount : 6;
   for (let i = 0; i < 6; i++) {
     let el = $('#dpi-' + i);
     if (!el) {
@@ -172,7 +176,7 @@ function renderDpi() {
       if (grid && i >= grid.children.length) {
         const field = document.createElement('div');
         field.className = 'field';
-        field.innerHTML = `<label>Stage ${i + 1}</label><input type="number" id="dpi-${i}" min="50" max="51200" step="50" />`;
+        field.innerHTML = `<label>Stage ${i + 1}</label><input type="number" id="dpi-${i}" min="50" max="42000" step="50" />`;
         grid.appendChild(field);
       }
       el = $('#dpi-' + i);
@@ -181,6 +185,13 @@ function renderDpi() {
     const v = stages[i];
     el.value = v != null ? v : '';
     el.placeholder = v != null ? '' : 'n/a';
+    const inactive = i >= activeCount;
+    el.disabled = inactive;
+    el.title = inactive ? `Stage ${i + 1} inactive (stage count = ${activeCount})` : '';
+    el.style.opacity = inactive ? '0.4' : '';
+  }
+  if (note && activeCount < 6) {
+    note.textContent += ` · ${activeCount} active stage${activeCount === 1 ? '' : 's'}`;
   }
   // Render the DPI-LED colours as swatches.
   const ledWrap = $('#dpi-leds');
@@ -200,23 +211,41 @@ function renderDpi() {
 $('#btn-dpi-apply').addEventListener('click', async () => {
   // Write all 6 stage records @ 0x0C (stride 4, {code, code, mode, check}).
   // Encoding via protocol.dpiValueToStage (mode-byte ranges — see renderDpi).
+  // Inactive stages (index >= dpiStageCount) are written with their CURRENT
+  // stored values (unchanged) so we never clobber them.
+  // Official software caps at 42000; values above that are rejected.
   // NOTE: writes are UNVERIFIED on real hardware (cmd 0x07).
+  const activeCount = config && config.dpiStageCount != null ? config.dpiStageCount : 6;
   let out = [];
   for (let i = 0; i < 6; i++) {
     const el = $('#dpi-' + i);
-    const dpi = el && el.value ? +el.value : null;
-    if (dpi == null) continue;
+    let dpi = el && el.value ? +el.value : null;
+    if (dpi == null) {
+      flashMsg('#dpi-msg', `Stage ${i + 1} is empty`, false);
+      return;
+    }
+    if (i >= activeCount) {
+      // Inactive: rewrite the stored record unchanged (read back from config).
+      const raw = config.dpiStageRaw[i];
+      if (!raw) {
+        flashMsg('#dpi-msg', `Stage ${i + 1} inactive and unreadable — aborting`, false);
+        return;
+      }
+      const sum = (raw.code + raw.code + raw.mode) & 0xff;
+      out.push(raw.code, raw.code, raw.mode, (0x55 - sum) & 0xff);
+      continue;
+    }
+    if (dpi > 42000) {
+      flashMsg('#dpi-msg', `Stage ${i + 1}: ${dpi} exceeds the official 42000 max`, false);
+      return;
+    }
     const s = window.attackshark.dpiValueToStage(dpi);
     if (!s) {
-      flashMsg('#dpi-msg', `Stage ${i + 1}: ${dpi} not encodable (50..51200, off-step)`, false);
+      flashMsg('#dpi-msg', `Stage ${i + 1}: ${dpi} not encodable (50..42000, off-step)`, false);
       return;
     }
     const sum = (s.b0 + s.b0 + s.mode) & 0xff;
     out.push(s.b0, s.b0, s.mode, (0x55 - sum) & 0xff);
-  }
-  if (!out.length) {
-    flashMsg('#dpi-msg', 'Nothing to write', false);
-    return;
   }
   const hexData = out.map((b) => b.toString(16).padStart(2, '0')).join('');
   const res = await window.attackshark.writeFlash(0x0c, hexData);

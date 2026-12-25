@@ -140,7 +140,7 @@ function buildBlob() {
     blob[i + 3] = proto.valueCheck((b0 + b1 + b2) & 0xff);
   };
   put8(0x00, proto.pollHzToByte(1000)); // polling rate = Hz/125
-  put8(0x02, 6);
+  put8(0x02, 6); // DPI stage count (active stages; 1-6)
   put8(0x04, 0); // auxiliary byte (0 on firmware <= 25600)
   put8(0x06, 0);
   put8(0xa9, 8);
@@ -168,7 +168,7 @@ function buildBlob() {
 test('parseConfig reads polling + scalars + 6 DPI stages + DPI LEDs + buttons + LED bar', () => {
   const cfg = proto.parseConfig(buildBlob());
   assert.strictEqual(cfg.pollingHz, 1000);
-  assert.strictEqual(cfg.buttonCount, 6);
+  assert.strictEqual(cfg.dpiStageCount, 6);
   assert.strictEqual(cfg.aux04, 0);
   assert.strictEqual(cfg.dpiGrade, 8);
   assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
@@ -212,6 +212,38 @@ test('DPI stage encoding: mode-byte ranges, verified vs Jamie\'s official-softwa
   assert.strictEqual(proto.dpiValueToStage(42001), null);
   assert.strictEqual(proto.dpiValueToStage(26050), null);
   assert.strictEqual(proto.dpiValueToStage(0), null);
+});
+test('0x02 = active DPI stage count (Jamie\'s dropdown dumps 6/5/4/3)', () => {
+  // Jamie's four dumps (2026-12-25): the stage-count dropdown changes ONLY
+  // byte 0x02 (+check) — the six stage records at 0x0C..0x23 stay stored.
+  const mk = (count) => {
+    const blob = Buffer.alloc(0xd8);
+    blob[0x00] = 0x10; blob[0x01] = proto.valueCheck(0x10); // 2000 Hz
+    blob[0x02] = count; blob[0x03] = proto.valueCheck(count);
+    blob[0x04] = 0x00; blob[0x05] = proto.valueCheck(0x00);
+    // stage records: 1000..8000 + 42000, identical in all four dumps
+    [1000, 2400, 3200, 5600, 8000].forEach((dpi, k) => {
+      const s = proto.dpiValueToStage(dpi);
+      const i = 0x0c + k * 4;
+      blob[i] = s.b0; blob[i + 1] = s.b0; blob[i + 2] = s.mode;
+      blob[i + 3] = proto.valueCheck((s.b0 + s.b0 + s.mode) & 0xff);
+    });
+    const s6 = proto.dpiValueToStage(42000);
+    blob[0x20] = s6.b0; blob[0x21] = s6.b0; blob[0x22] = s6.mode;
+    blob[0x23] = proto.valueCheck((s6.b0 + s6.b0 + s6.mode) & 0xff);
+    return blob;
+  };
+  for (const count of [6, 5, 4, 3]) {
+    const cfg = proto.parseConfig(mk(count));
+    assert.strictEqual(cfg.dpiStageCount, count, `stage count ${count}`);
+    assert.strictEqual(cfg.dpiStages.length, 6, 'all 6 records still parsed');
+    assert.strictEqual(cfg.dpiStages[5], 42000, 'records unchanged');
+  }
+  // Jamie's exact dump check bytes: 06->4f, 05->50, 04->51, 03->52
+  assert.strictEqual(proto.valueCheck(6), 0x4f);
+  assert.strictEqual(proto.valueCheck(5), 0x50);
+  assert.strictEqual(proto.valueCheck(4), 0x51);
+  assert.strictEqual(proto.valueCheck(3), 0x52);
 });
 test('polling Hz<->byte round-trips', () => {
   for (const hz of [125, 250, 500, 1000, 2000, 4000, 8000]) {
@@ -283,7 +315,7 @@ console.log('\n== MockDevice end-to-end ==');
     const mgr = await ConnectionManager.openMock();
     const cfg = await mgr.readConfig();
     assert.strictEqual(cfg.pollingHz, 1000);
-    assert.strictEqual(cfg.buttonCount, 6);
+    assert.strictEqual(cfg.dpiStageCount, 6);
     assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
     await mgr.close();
   });

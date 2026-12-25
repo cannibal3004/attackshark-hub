@@ -153,7 +153,13 @@ function parseFrame(frame) {
  *   0x00 polling rate = Hz / 125   (byte + 0x55-value check)
  *        verified: 4000Hz->0x20(32), 2000Hz->0x10(16). NOT device_id (an
  *        earlier misreading); it changes with the polling-rate setting.
- *   0x02 button_count (byte + check)
+ *   0x02 dpiStageCount (byte + check) — the ACTIVE DPI stage count (1-6).
+ *        Verified by Jamie's stage-count dropdown dumps (2026-12-25):
+ *        dropdown 6/5/4/3 -> 0x02 = 06/05/04/03, check OK each time. The six
+ *        stage RECORDS at 0x0C..0x23 stay stored regardless; only the first
+ *        0x02 stages are active. (Was mislabelled "button_count" — the mouse
+ *        has 6 buttons AND 6 stages by default, so the byte was always 06
+ *        until the dropdown experiment distinguished them.)
  *   0x04 (byte + check; 0 on all firmware up to 25600. Was 05 in one early
  *        42000-era dump — likely written by the vendor software's "long-range"
  *        path or leftover state; not part of the stage encoding, proven by the
@@ -251,7 +257,7 @@ function pollHzToByte(hz) {
 function parseConfig(blob) {
   const cfg = {
     pollingHz: 1000,
-    buttonCount: 6,
+    dpiStageCount: 6, // active DPI stages (1-6); records beyond it stay stored
     profileIndex: 2,
     dpiGrade: 8,
     dpiStages: [], // decoded DPI values, one per stage record
@@ -277,7 +283,8 @@ function parseConfig(blob) {
 
   // 0x00 = polling rate (Hz/125), verified by the 4000->2000 diff.
   cfg.pollingHz = pollByteToHz(field8(0x00, 8));
-  cfg.buttonCount = field8(0x02, 6);
+  // 0x02 = ACTIVE DPI stage count (1-6), verified by the dropdown dumps.
+  cfg.dpiStageCount = field8(0x02, 6);
   // 0x04 = auxiliary byte (0 on all firmware <= 25600; was 05 in one early
   // 42000-era dump — see header notes. Not part of the stage encoding.)
   cfg.aux04 = field8(0x04, 0);

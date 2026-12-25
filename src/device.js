@@ -52,7 +52,7 @@ class MockDevice {
   _seedConfig() {
     // Mirror the CONFIRMED layout (see protocol.js parseConfig), validated
     // against Jamie's real-hardware A/B flash diffs:
-    //   0x00 polling rate = Hz/125 (+check), 0x02 button_count,
+    //   0x00 polling rate = Hz/125 (+check), 0x02 active DPI stage count,
     //   0x0C 6 x DPI stage records {code, code, mode, check} with mode-byte
     //       ranges (0x00: 50..12800 step 50, 0x44: 12850..25600 step 50,
     //       0x55: 25700..51200 step 100),
@@ -61,7 +61,7 @@ class MockDevice {
     //   0xA0 LED bar (6 bytes + check), 0xA9 dpi grade.
     this.flash[0x00] = 8; // polling: 1000 Hz / 125 = 8
     this.flash[0x01] = valueCheck(8);
-    this._setField8(0x02, 6); // button count
+    this._setField8(0x02, 6); // active DPI stage count (1-6)
     this.flash[0x04] = 0; // auxiliary byte (0 on firmware <= 25600)
     this.flash[0x05] = valueCheck(0);
     this._setField8(0x06, 0);
