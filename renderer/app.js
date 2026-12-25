@@ -466,8 +466,10 @@ $('#btn-poll').addEventListener('click', async () => {
   const hexData = data.map((b) => b.toString(16).padStart(2, '0')).join('');
   const res = await window.attackshark.writeFlash(0x00, hexData);
   if (res.ok) {
-    config = res.config;
-    renderStatus({ connected: true, config });
+    // Full status refresh (re-reads battery, version AND config from the
+    // device) — never hand-build a partial status object, or the battery /
+    // firmware panels get wiped by the re-render.
+    await refresh();
     flashMsg('#poll-msg', `Polling set to ${hz} Hz (verified)`);
   } else {
     flashMsg('#poll-msg', 'Write failed: ' + (res.error || ''), false);
