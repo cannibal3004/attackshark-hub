@@ -96,96 +96,90 @@ function renderStatus(s) {
 }
 
 // --- button map --------------------------------------------------------------
+// NOTE: on this firmware the 0x0C region is the DPI stage records and 0x2C is
+// the DPI-LED colours (confirmed against the official software) — there is no
+// separate button map in the 216-byte config blob. The Buttons tab therefore
+// shows an explanatory note instead of an editable map.
 const BUTTON_NAMES = ['Left', 'Right', 'Middle', 'Back', 'Forward', 'DPI', 'Side1', 'Side2'];
 
 function renderButtons() {
   const wrap = $('#button-map');
   wrap.innerHTML = '';
   if (!config) return;
-  const table = document.createElement('table');
-  table.innerHTML = '<tr><th>Button</th><th>Type</th><th>Code</th><th>Arg</th></tr>';
-  config.buttons.forEach((btn, i) => {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td>${BUTTON_NAMES[i] || 'Btn ' + (i + 1)}</td>
-      <td><input type="number" data-i="${i}" data-k="type" value="${btn.type}" min="0" max="255" style="width:70px"></td>
-      <td><input type="number" data-i="${i}" data-k="code" value="${btn.code}" min="0" max="255" style="width:70px"></td>
-      <td><input type="number" data-i="${i}" data-k="arg" value="${btn.arg}" min="0" max="255" style="width:70px"></td>`;
-    table.appendChild(tr);
-  });
-  wrap.appendChild(table);
+  const note = document.createElement('p');
+  note.className = 'muted';
+  note.textContent =
+    'This firmware stores DPI stages at 0x0C and DPI-LED colours at 0x2C in the ' +
+    'config blob — there is no separate button map here. Button remapping uses a ' +
+    'different command path (not yet reverse-engineered). See the DPI and Lighting tabs.';
+  wrap.appendChild(note);
 }
 
-$('#btn-buttons-apply').addEventListener('click', async () => {
-  if (!config) return;
-  // Rebuild the 32-byte button region (primary layer @ 0x0C). The device uses
-  // a PLAIN-SUM check byte here (not the header's 0x55-sum) — confirmed on
-  // real hardware. Preserve whatever convention each entry already had so we
-  // don't corrupt a map we didn't fully understand.
-  let out = [];
-  const inputs = $$('#button-map input');
-  const vals = {};
-  inputs.forEach((inp) => {
-    const i = +inp.dataset.i, k = inp.dataset.k;
-    (vals[i] = vals[i] || {})[k] = +inp.value & 0xff;
-  });
-  for (let i = 0; i < 8; i++) {
-    const v = vals[i] || { type: 0, code: 0, arg: 0 };
-    const prev = (config.buttons && config.buttons[i]) || {};
-    const sum = (v.type + v.code + v.arg) & 0xff;
-    // Reproduce the existing convention: plain sum if the device used it,
-    // else the header 0x55-sum. Default to plain sum (matches real hardware).
-    const ck = prev.hdrCheck === false ? sum : (0x55 - sum) & 0xff;
-    out.push(v.type, v.code, v.arg, ck);
-  }
-  const hexData = out.map((b) => b.toString(16).padStart(2, '0')).join('');
-  const res = await window.attackshark.writeFlash(0x0c, hexData);
-  if (res.ok) {
-    config = res.config;
-    renderButtons();
-    flashMsg('#buttons-msg', 'Button map written + verified');
-  } else {
-    flashMsg('#buttons-msg', 'Write failed: ' + (res.error || ''), false);
-  }
-});
-
 // --- DPI ----------------------------------------------------------------------
+// Confirmed layout: 6 stage records @ 0x0C, stride 4 {code, ?, ?, 0x55-sum},
+// DPI = (code + 1) * 50. 8 DPI-LED colour records @ 0x2C, stride 4 {R,G,B,check}.
 function renderDpi() {
   if (!config) return;
-  // The old 4-stage model (0xC3 region) was WRONG for this firmware — that
-  // region is placeholder (00 00 80 3f x4). The vendor's ReadCurrentDPI reads
-  // a 3-byte record from flash 0x04. Show the grade + raw record bytes rather
-  // than a guessed number; only fill the stage inputs if plausible values exist.
-  const grade = config.dpiGrade != null ? config.dpiGrade : '—';
-  const raw = (config.dpiRaw || []).map((b) => b.toString(16).padStart(2, '0')).join(' ');
+  const stages = config.dpiStages || [];
   const note = $('#dpi-grade-note');
   if (note) {
     note.textContent =
-      `grade ${grade} · current-DPI record @0x04: ${raw || '(n/a)'}` +
-      (config.dpiStages && config.dpiStages.length
-        ? ` · legacy stages: ${config.dpiStages.join(', ')}`
-        : ' · (4-stage model not present on this firmware)');
+      `grade ${config.dpiGrade != null ? config.dpiGrade : '—'} · ` +
+      `stages: ${stages.filter((v) => v != null).join(', ') || '(none read)'}`;
   }
-  for (let i = 0; i < 4; i++) {
-    const el = $('#dpi-' + i);
+  // Fill up to 6 stage inputs (the HTML has 4; extend dynamically if needed).
+  for (let i = 0; i < 6; i++) {
+    let el = $('#dpi-' + i);
+    if (!el) {
+      // Create the input if the HTML only has 4.
+      const grid = document.querySelector('.dpi-grid');
+      if (grid && i >= grid.children.length) {
+        const field = document.createElement('div');
+        field.className = 'field';
+        field.innerHTML = `<label>Stage ${i + 1}</label><input type="number" id="dpi-${i}" min="50" max="26000" step="50" />`;
+        grid.appendChild(field);
+      }
+      el = $('#dpi-' + i);
+    }
     if (!el) continue;
-    const v = config.dpiStages && config.dpiStages[i];
+    const v = stages[i];
     el.value = v != null ? v : '';
     el.placeholder = v != null ? '' : 'n/a';
+  }
+  // Render the DPI-LED colours as swatches.
+  const ledWrap = $('#dpi-leds');
+  if (ledWrap) {
+    ledWrap.innerHTML = '';
+    (config.dpiLeds || []).forEach((led, i) => {
+      if (!led) return;
+      const sw = document.createElement('div');
+      sw.className = 'dpi-led-swatch';
+      sw.title = `Stage ${i + 1}: rgb(${led.r},${led.g},${led.b})`;
+      sw.style.background = `rgb(${led.r},${led.g},${led.b})`;
+      ledWrap.appendChild(sw);
+    });
   }
 }
 
 $('#btn-dpi-apply').addEventListener('click', async () => {
-  // Four 4-byte LE stages @ 0xC3, each followed by a check byte (0x55 - sum).
+  // Write 6 stage records @ 0x0C, stride 4: {code=(DPI/50)-1, 0, 0, 0x55-sum}.
+  // NOTE: writes are UNVERIFIED on real hardware (cmd 0x07) — guarded by the
+  // main-process write path which verifies by re-reading.
   let out = [];
-  for (let i = 0; i < 4; i++) {
-    const v = +$('#dpi-' + i).value & 0xffffffff;
-    const b = [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff];
-    const sum = (b[0] + b[1] + b[2] + b[3]) & 0xff;
-    out.push(...b, (0x55 - sum) & 0xff);
+  for (let i = 0; i < 6; i++) {
+    const el = $('#dpi-' + i);
+    const dpi = el && el.value ? +el.value : null;
+    if (dpi == null) continue;
+    const code = Math.max(0, Math.min(255, Math.round(dpi / 50) - 1));
+    const sum = (code + 0 + 0) & 0xff;
+    out.push(code, 0, 0, (0x55 - sum) & 0xff);
+  }
+  if (!out.length) {
+    flashMsg('#dpi-msg', 'Nothing to write', false);
+    return;
   }
   const hexData = out.map((b) => b.toString(16).padStart(2, '0')).join('');
-  const res = await window.attackshark.writeFlash(0xc3, hexData);
+  const res = await window.attackshark.writeFlash(0x0c, hexData);
   if (res.ok) {
     config = res.config;
     renderDpi();

@@ -132,45 +132,54 @@ function buildBlob() {
     blob[i] = v & 0xff;
     blob[i + 1] = proto.valueCheck(v);
   };
-  const put32 = (i, v) => {
-    blob.writeUInt32LE(v, i);
-    const sum = (blob[i] + blob[i + 1] + blob[i + 2] + blob[i + 3]) & 0xff;
-    blob[i + 4] = proto.valueCheck(sum);
+  // stride-4 record {b0,b1,b2,check} with 0x55-sum check
+  const putRec = (i, b0, b1, b2) => {
+    blob[i] = b0 & 0xff;
+    blob[i + 1] = b1 & 0xff;
+    blob[i + 2] = b2 & 0xff;
+    blob[i + 3] = proto.valueCheck((b0 + b1 + b2) & 0xff);
   };
   put8(0x00, 1);
   put8(0x02, 6);
   put8(0x04, 2);
   put8(0x06, 3);
   put8(0xa9, 8);
-  [0xc3, 0xc8, 0xcd, 0xd2].forEach((off, k) => put32(off, [800, 1600, 3200, 6400][k]));
-  for (let k = 0; k < 8; k++) {
-    const i = 0x0c + k * 4;
-    blob[i] = 1;
-    blob[i + 1] = k + 1;
-    blob[i + 2] = 0;
-    blob[i + 3] = proto.valueCheck(1 + (k + 1));
-  }
+  // 6 DPI stage records @ 0x0C, stride 4: code=(DPI/50)-1
+  [1000, 2400, 3200, 5600, 8000, 12800].forEach((dpi, k) => {
+    putRec(0x0c + k * 4, proto.dpiValueToCode(dpi), 0, 0);
+  });
+  // 8 DPI-LED colour records @ 0x2C, stride 4: {R,G,B,check}
+  const cols = [
+    [0xff, 0x00, 0x00], [0x00, 0xff, 0x00], [0x00, 0x00, 0xff], [0xff, 0xff, 0x00],
+    [0x00, 0xff, 0xff], [0xff, 0x00, 0xff], [0xff, 0x00, 0xff], [0xff, 0x00, 0xff],
+  ];
+  cols.forEach((c, k) => putRec(0x2c + k * 4, c[0], c[1], c[2]));
   const bar = [0xff, 0x00, 0x00, 0x00, 0xff, 0x00];
   bar.forEach((b, k) => (blob[0xa0 + k] = b));
   blob[0xa6] = proto.valueCheck(bar.reduce((a, b) => a + b, 0) & 0xff);
   return blob;
 }
-test('parseConfig reads scalars + 4 DPI stages + buttons + LED bar', () => {
+test('parseConfig reads scalars + 6 DPI stages + DPI LEDs + LED bar', () => {
   const cfg = proto.parseConfig(buildBlob());
   assert.strictEqual(cfg.deviceId, 1);
   assert.strictEqual(cfg.buttonCount, 6);
   assert.strictEqual(cfg.profileIndex, 2);
   assert.strictEqual(cfg.reportRate, 3);
   assert.strictEqual(cfg.dpiGrade, 8);
-  assert.deepStrictEqual(cfg.dpiStages, [800, 1600, 3200, 6400]);
-  assert.strictEqual(cfg.buttons.length, 8);
-  assert.strictEqual(cfg.buttons[0].type, 1);
-  assert.strictEqual(cfg.buttons[0].code, 1);
-  assert.strictEqual(cfg.buttons[0].arg, 0);
-  assert.strictEqual(cfg.buttons[7].type, 1);
-  assert.strictEqual(cfg.buttons[7].code, 8);
-  assert.strictEqual(cfg.buttons[7].arg, 0);
+  assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
+  assert.strictEqual(cfg.dpiLeds.length, 8);
+  assert.deepStrictEqual(
+    cfg.dpiLeds.slice(0, 3).map((l) => [l.r, l.g, l.b]),
+    [[0xff, 0, 0], [0, 0xff, 0], [0, 0, 0xff]]
+  );
   assert.deepStrictEqual(cfg.ledBar, [0xff, 0x00, 0x00, 0x00, 0xff, 0x00]);
+});
+test('dpi code<->value round-trips', () => {
+  for (const dpi of [1000, 2400, 3200, 5600, 8000, 12800]) {
+    assert.strictEqual(proto.dpiCodeToValue(proto.dpiValueToCode(dpi)), dpi);
+  }
+  // 42000 exceeds the 8-bit code range -> clamps to max (12800)
+  assert.strictEqual(proto.dpiValueToCode(42000), 255);
 });
 test('parseConfig falls back to defaults on corrupted field', () => {
   const blob = buildBlob();
@@ -220,7 +229,7 @@ console.log('\n== MockDevice end-to-end ==');
     const cfg = await mgr.readConfig();
     assert.strictEqual(cfg.deviceId, 1);
     assert.strictEqual(cfg.buttonCount, 6);
-    assert.deepStrictEqual(cfg.dpiStages, [800, 1600, 3200, 6400]);
+    assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
     await mgr.close();
   });
   await atest('mock: battery + version', async () => {
@@ -234,15 +243,14 @@ console.log('\n== MockDevice end-to-end ==');
   });
   await atest('mock: writeFlash then readConfig reflects change', async () => {
     const mgr = await ConnectionManager.openMock();
-    // Change DPI stage 1 from 800 to 1200 (write 4 bytes + check at 0xC3)
-    const v = 1200;
-    const b = [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff];
-    const sum = (b[0] + b[1] + b[2] + b[3]) & 0xff;
-    const region = Buffer.from([...b, (0x55 - sum) & 0xff]);
-    const ok = await mgr.writeFlash(0xc3, region);
+    // Change DPI stage 1 from 1000 to 1600: write a stage record {code,0,0,check}
+    // at 0x0C. code = (1600/50)-1 = 31.
+    const code = 31;
+    const region = Buffer.from([code, 0, 0, (0x55 - code) & 0xff]);
+    const ok = await mgr.writeFlash(0x0c, region);
     assert.ok(ok, 'writeFlash returned ok');
     const cfg = await mgr.readConfig();
-    assert.strictEqual(cfg.dpiStages[0], 1200, 'DPI stage 0 updated to 1200');
+    assert.strictEqual(cfg.dpiStages[0], 1600, 'DPI stage 0 updated to 1600');
     await mgr.close();
   });
   await atest('mock: setProfile acks', async () => {
@@ -255,7 +263,7 @@ console.log('\n== MockDevice end-to-end ==');
     const mgr = await ConnectionManager.openMock();
     await mgr.factoryReset();
     const cfg = await mgr.readConfig();
-    assert.deepStrictEqual(cfg.dpiStages, [800, 1600, 3200, 6400]);
+    assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
     await mgr.close();
   });
 

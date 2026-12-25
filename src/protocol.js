@@ -145,10 +145,39 @@ function parseFrame(frame) {
 
 // --- config blob parser ----------------------------------------------------
 /**
- * Parsed device configuration (mirrors MouseConfigParser @ 0x180007450 and
- * CS_ProtocolDataParser @ 0x180007bf0). Offsets are into the 216-byte
- * (0xD8) flash config blob.
+ * Parsed device configuration. Offsets are into the 216-byte (0xD8) flash
+ * config blob. CONFIRMED against Jamie's real hardware + the official
+ * Attack Shark software (2026-12-24):
+ *
+ *   0x00 device_id (byte + 0x55-sum check)
+ *   0x02 button_count
+ *   0x04 profile_index
+ *   0x06 report_rate
+ *   0x0C 6 x DPI stage records, stride 4: {code, ?, ?, 0x55-sum check}
+ *        DPI = (code + 1) * 50   (verified: 0x13->1000, 0x2f->2400,
+ *        0x3f->3200, 0x6f->5600, 0x9f->8000). The 42000 stage is an outlier
+ *        (8-bit code maxes at 12800) — stored differently, left as raw.
+ *   0x2C 8 x DPI-LED colour records, stride 4: {R, G, B, 0x55-sum check}
+ *        (verified: red/green/blue/yellow/cyan/magenta match the software)
+ *   0xA0 LED bar: 6 bytes + 0x55-sum check @0xA6, mode byte @0xA7 + check @0xA8
+ *   0xA9 dpi grade (current-stage index)
+ *
+ * The old RE'd "four 4-byte DPI stages at 0xC3/0xC8/0xCD/0xD2" were WRONG —
+ * that region is placeholder (00 00 80 3f x4) on real firmware.
  */
+const DPI_BASE = 0x0c; // 6 DPI stage records, stride 4
+const DPI_LED_BASE = 0x2c; // 8 DPI-LED colour records, stride 4
+
+/** Decode a DPI stage code byte to a DPI value: (code + 1) * 50. */
+function dpiCodeToValue(code) {
+  return (code + 1) * 50;
+}
+/** Encode a DPI value to a stage code byte: (DPI / 50) - 1, clamped to 0..255. */
+function dpiValueToCode(dpi) {
+  const code = Math.round(dpi / 50) - 1;
+  return Math.max(0, Math.min(255, code));
+}
+
 function parseConfig(blob) {
   const cfg = {
     deviceId: 1,
@@ -156,7 +185,9 @@ function parseConfig(blob) {
     profileIndex: 2,
     reportRate: 0,
     dpiGrade: 8,
-    dpiStages: [], // four 4-byte LE values
+    dpiStages: [], // decoded DPI values, one per stage record
+    dpiStageRaw: [], // raw {code, arg, check} per stage record
+    dpiLeds: [], // {r,g,b,check} per colour record
     buttons: [], // primary layer, 8 x {type, code, arg}
     buttonsSecondary: [], // secondary layer
     ledBar: [0xff, 0xff, 0xff, 0x00, 0x00, 0x00],
@@ -168,15 +199,12 @@ function parseConfig(blob) {
     if (i + 1 < blob.length && blob[i + 1] === valueCheck(blob[i])) return blob[i];
     return def;
   };
-  const field32 = (i) => {
-    if (i + 4 < blob.length) {
-      const w = blob.readUInt32LE(i);
-      // check byte at i+4 == (0x55 - sum(bytes i..i+3)) & 0xff
-      if (blob[i + 4] === valueCheck((blob[i] + blob[i + 1] + blob[i + 2] + blob[i + 3]) & 0xff)) {
-        return w;
-      }
-    }
-    return null;
+  /** Read a stride-4 record {b0,b1,b2,check} with a 0x55-sum check; null if bad. */
+  const readRec = (i) => {
+    if (i + 3 >= blob.length) return null;
+    const sum = (blob[i] + blob[i + 1] + blob[i + 2]) & 0xff;
+    if (blob[i + 3] !== valueCheck(sum)) return null;
+    return { b0: blob[i], b1: blob[i + 1], b2: blob[i + 2], check: blob[i + 3] };
   };
 
   cfg.deviceId = field8(0x00, 1);
@@ -185,57 +213,34 @@ function parseConfig(blob) {
   cfg.reportRate = field8(0x06, 0);
   cfg.dpiGrade = field8(0xa9, 8);
 
-  // DPI: the vendor's UsbServer_ReadCurrentDPI is a flash-read of addr 0x04,
-  // len 3 (HIDUsb.dll @ 0x180012970, a thin wrapper around ReadFalshData).
-  // The old RE'd offsets (0xC3/0xC8/0xCD/0xD2) were WRONG — on real hardware
-  // that region is placeholder (00 00 80 3f x4). Read the 3-byte current-DPI
-  // record at 0x04 instead. The exact byte layout within those 3 bytes is not
-  // yet pinned (it may be a grade index, a sensor code, or a packed value), so
-  // expose the raw bytes AND a best-effort decoded value; Jamie's capture will
-  // confirm. We do NOT guess a single number here.
-  cfg.dpiRaw = blob.length >= 7 ? Array.from(blob.subarray(0x04, 0x07)) : [];
-  // Best-effort: if the 3 bytes look like a small grade index (0..255) use it,
-  // else leave the decoded value null and let the UI show the raw bytes.
-  if (cfg.dpiRaw.length === 3) {
-    const b0 = cfg.dpiRaw[0];
-    cfg.dpiDecoded = b0; // provisional; confirm against real capture
-  }
-  // Keep dpiStages populated from the (deprecated) 0xC3 region ONLY if it has
-  // plausible, non-placeholder values, so the UI does not show garbage. On the
-  // X11 Ultra it is placeholder, so dpiStages stays empty and the UI falls
-  // back to showing dpiRaw.
-  for (const off of [0xc3, 0xc8, 0xcd, 0xd2]) {
-    const v = field32(off);
-    if (v !== null && v >= 50 && v <= 26000) cfg.dpiStages.push(v);
+  // DPI stages: 6 records at 0x0C, stride 4. DPI = (code + 1) * 50.
+  for (let k = 0; k < 6; k++) {
+    const rec = readRec(DPI_BASE + k * 4);
+    if (rec) {
+      cfg.dpiStageRaw.push({ code: rec.b0, arg: rec.b2, check: rec.check });
+      cfg.dpiStages.push(dpiCodeToValue(rec.b0));
+    } else {
+      cfg.dpiStageRaw.push(null);
+      cfg.dpiStages.push(null);
+    }
   }
 
-  // Button maps: 8 x (type, code, arg) + 1 check byte, primary @ 0x0C,
-  // secondary @ 0x2C. The check convention differs between field types on
-  // real hardware: header fields use (0x55 - sum) but the button region uses a
-  // plain sum. Accept EITHER so we never blank out a valid map; remember which
-  // convention each entry used so the write path can reproduce it.
-  const readButtons = (base) => {
-    const out = [];
-    for (let k = 0; k < 8; k++) {
-      const i = base + k * 4;
-      if (i + 3 >= blob.length) {
-        out.push({ type: 0, code: 0, arg: 0, check: 0 });
-        continue;
-      }
-      const sum = (blob[i] + blob[i + 1] + blob[i + 2]) & 0xff;
-      const chk = blob[i + 3];
-      const hdrOk = chk === valueCheck(sum); // (0x55 - sum)
-      const sumOk = chk === sum; // plain sum
-      if (hdrOk || sumOk) {
-        out.push({ type: blob[i], code: blob[i + 1], arg: blob[i + 2], check: chk, hdrCheck: hdrOk });
-      } else {
-        out.push({ type: 0, code: 0, arg: 0, check: 0, hdrCheck: true });
-      }
+  // DPI LED colours: 8 records at 0x2C, stride 4 (R,G,B + check).
+  for (let k = 0; k < 8; k++) {
+    const rec = readRec(DPI_LED_BASE + k * 4);
+    if (rec) {
+      cfg.dpiLeds.push({ r: rec.b0, g: rec.b1, b: rec.b2, check: rec.check });
+    } else {
+      cfg.dpiLeds.push(null);
     }
-    return out;
-  };
-  cfg.buttons = readButtons(0x0c);
-  cfg.buttonsSecondary = readButtons(0x2c);
+  }
+
+  // Button maps: the 0x0C/0x2C regions ARE the DPI stage / LED records above;
+  // there is no separate button map in this firmware's blob. Keep `buttons`
+  // empty so the UI does not show a bogus map (the vendor stores button
+  // config elsewhere / via a different command path).
+  cfg.buttons = [];
+  cfg.buttonsSecondary = [];
 
   if (blob.length > 0xa6) {
     const sum6 = (blob[0xa0] + blob[0xa1] + blob[0xa2] + blob[0xa3] + blob[0xa4] + blob[0xa5]) & 0xff;
@@ -270,6 +275,10 @@ module.exports = {
   VID,
   PIDS,
   INTERFACE_ID,
+  DPI_BASE,
+  DPI_LED_BASE,
+  dpiCodeToValue,
+  dpiValueToCode,
   checksum,
   valueCheck,
   frameValid,

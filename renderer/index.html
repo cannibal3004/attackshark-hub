@@ -66,10 +66,9 @@
     <!-- BUTTONS -->
     <section id="tab-buttons" class="panel">
       <p class="muted">
-        Each button maps to an action. <b>Type</b> selects the action class,
-        <b>Code</b> the key/macro number, <b>Arg</b> a parameter.
-        Changes are written to flash with a verify pass — there is no separate
-        "save"; writing the flash <i>is</i> the save.
+        This firmware stores DPI stages at flash 0x0C and DPI-LED colours at
+        0x2C — there is no separate button map in the config blob. Button
+        remapping uses a different command path (not yet reverse-engineered).
       </p>
       <div id="button-map" class="grid"></div>
       <div class="row">
@@ -91,6 +90,8 @@
         <button id="btn-dpi-apply" class="primary">Write DPI stages</button>
         <span id="dpi-msg" class="muted"></span>
       </div>
+      <p class="muted">DPI stage indicator colours (read from flash 0x2C):</p>
+      <div id="dpi-leds" class="dpi-leds"></div>
     </section>
 
     <!-- MACROS -->
