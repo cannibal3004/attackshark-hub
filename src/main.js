@@ -217,6 +217,22 @@ ipcMain.handle('as:writeFlash', async (_evt, { addr, data } = {}) => {
   }
 });
 
+// Guarded flash-write self-test (cmd 0x07 verification): writes a CHANGED
+// pattern to the unused byte 0x06, verifies the readback changed, then
+// restores the original. See ConnectionManager.flashSelfTest for details.
+ipcMain.handle('as:flashSelfTest', async () => {
+  if (!manager) return { ok: false, error: 'not connected', steps: [] };
+  dlog('ipc', 'as:flashSelfTest (guarded 0x06 write/verify/restore)');
+  try {
+    const res = await manager.flashSelfTest();
+    dlog('ipc', 'as:flashSelfTest done', { ok: res.ok, steps: res.steps.length });
+    return res;
+  } catch (e) {
+    dlog('ipc', 'as:flashSelfTest threw', { error: e.message });
+    return { ok: false, error: e.message, steps: [] };
+  }
+});
+
 ipcMain.handle('as:setProfile', async (_evt, index) => {
   if (!manager) return { ok: false, error: 'not connected' };
   try {

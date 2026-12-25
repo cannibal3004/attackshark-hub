@@ -309,6 +309,68 @@ test('JS simple-command frame matches Python build_simple_command', () => {
   assert.strictEqual(f[16], proto.checksum(f.subarray(0, 16)));
 });
 
+console.log('\n== guarded flash-write self-test ==');
+(async () => {
+  await atest('self-test passes on a working mock', async () => {
+    const mgr = await ConnectionManager.openMock();
+    const before = await mgr.readFlash(0x06, 2);
+    const res = await mgr.flashSelfTest();
+    assert.strictEqual(res.ok, true, 'self-test should pass: ' + JSON.stringify(res));
+    assert.strictEqual(res.steps.length, 3, 'three steps: baseline, write-changed, restore');
+    assert.ok(res.steps.every((s) => s.ok), 'every step OK');
+    const after = await mgr.readFlash(0x06, 2);
+    assert.ok(before.equals(after), 'flash 0x06..0x07 restored to original');
+    await mgr.close();
+  });
+  await atest('self-test detects an ignored write (no-op flash)', async () => {
+    const mgr = await ConnectionManager.openMock();
+    // Sabotage: make FLASH_WRITE a no-op (simulates firmware ignoring 0x07).
+    const origHandle = mgr.transport.handleFrame.bind(mgr.transport);
+    mgr.transport.handleFrame = (frame) => {
+      if (frame && frame[1] === 0x07) {
+        const resp = Buffer.alloc(17);
+        resp[0] = 0x08;
+        resp[1] = 0x07;
+        resp[16] = proto.checksum(resp.subarray(0, 16));
+        return resp; // ack, but no flash change
+      }
+      return origHandle(frame);
+    };
+    const res = await mgr.flashSelfTest();
+    assert.strictEqual(res.ok, false, 'no-op flash must FAIL the self-test');
+    assert.strictEqual(res.steps[0].ok, true, 'baseline read still OK');
+    assert.strictEqual(res.steps[1].ok, false, 'write-changed step must fail');
+    assert.ok(/NOT confirmed/i.test(res.error || ''), 'error explains the failure');
+    await mgr.close();
+  });
+  await atest('self-test detects a failed restore', async () => {
+    const mgr = await ConnectionManager.openMock();
+    // Sabotage: writes work, but the FIRST write's data is corrupted in transit
+    // (pattern write lands, restore write lands wrong) — simulate by making
+    // writes apply pattern but ignore restores.
+    let writeCount = 0;
+    const origHandle = mgr.transport.handleFrame.bind(mgr.transport);
+    mgr.transport.handleFrame = (frame) => {
+      if (frame && frame[1] === 0x07) {
+        writeCount++;
+        if (writeCount >= 2) {
+          // corrupt the restore payload
+          const f = Buffer.from(frame);
+          f[6] ^= 0xff;
+          return origHandle(f);
+        }
+      }
+      return origHandle(frame);
+    };
+    const res = await mgr.flashSelfTest();
+    assert.strictEqual(res.ok, false, 'corrupted restore must FAIL');
+    assert.strictEqual(res.steps[1].ok, true, 'pattern write verified');
+    assert.strictEqual(res.steps[2].ok, false, 'restore step must fail');
+    assert.ok(/RESTORE did not verify/i.test(res.error || ''), 'error warns about restore');
+    await mgr.close();
+  });
+})();
+
 console.log('\n== MockDevice end-to-end ==');
 (async () => {
   await atest('mock: connect reads config', async () => {

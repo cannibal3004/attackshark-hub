@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('attackshark', {
   status: () => ipcRenderer.invoke('as:status'),
   readFlash: (addr, length) => ipcRenderer.invoke('as:readFlash', { addr, length }),
   writeFlash: (addr, hexData) => ipcRenderer.invoke('as:writeFlash', { addr, data: hexData }),
+  flashSelfTest: () => ipcRenderer.invoke('as:flashSelfTest'),
   setProfile: (index) => ipcRenderer.invoke('as:setProfile', index),
   factoryReset: () => ipcRenderer.invoke('as:factoryReset'),
   meta: () => ipcRenderer.invoke('as:meta'),

@@ -632,6 +632,100 @@ class ConnectionManager {
     return ok;
   }
 
+  /**
+   * Write `data` at `addr` and read it back; returns { written, readback,
+   * match }. The readback is the ground truth — the write ACK alone proves
+   * nothing about whether flash was actually programmed.
+   */
+  async writeVerify(addr, data) {
+    const written = await this.writeFlash(addr, data);
+    const readback = await this.readFlash(addr, data.length);
+    const match =
+      written && readback.length === data.length && readback.equals(data);
+    return { written, readback, match };
+  }
+
+  /**
+   * GUARDED FLASH-WRITE SELF-TEST (cmd 0x07 verification).
+   *
+   * Writes back unchanged bytes prove NOTHING — a silently-ignored write looks
+   * identical. So the test writes a CHANGED value, confirms the readback
+   * changed, then RESTORES the original and confirms the readback matches.
+   *
+   * Target: flash byte 0x06, the one field analysis shows is unused/zero on
+   * this firmware across every dump — so even a power-loss mid-test cannot
+   * corrupt a real setting. Steps:
+   *   1. read original byte(s)          -> baseline
+   *   2. write pattern (original^0xFF) -> readback must DIFFER from baseline
+   *   3. write original back            -> readback must EQUAL baseline
+   * Returns { ok, steps, error }. Every step's data is logged for the Debug
+   * tab so Jamie can see exactly what the device did.
+   */
+  async flashSelfTest() {
+    const ADDR = 0x06;
+    const LEN = 2; // 0x06..0x07 (value + check byte); both unused on this fw
+    const steps = [];
+    const step = (name, detail, ok) => {
+      steps.push({ name, detail, ok });
+      busLog('wtest', `step "${name}": ${detail} -> ${ok ? 'OK' : 'FAIL'}`);
+    };
+    try {
+      // 1. Baseline read.
+      const base = await this.readFlash(ADDR, LEN);
+      if (base.length < LEN) {
+        step('baseline-read', `short read (${base.length}/${LEN} bytes)`, false);
+        return { ok: false, steps, error: 'baseline read failed — is the device connected?' };
+      }
+      step('baseline-read', `0x06..0x07 = ${base.toString('hex')}`, true);
+
+      // 2. Write a changed pattern and verify the readback differs.
+      const pattern = Buffer.from(base);
+      for (let i = 0; i < LEN; i++) pattern[i] ^= 0xff;
+      const w1 = await this.writeVerify(ADDR, pattern);
+      step(
+        'write-changed',
+        `wrote ${pattern.toString('hex')} -> readback ${w1.readback.toString('hex')} ` +
+          `(ack=${w1.written ? 'yes' : 'no'})`,
+        w1.match
+      );
+      if (!w1.match) {
+        return {
+          ok: false,
+          steps,
+          error:
+            'flash write NOT confirmed: the readback did not match the written ' +
+            'pattern. Either cmd 0x07 is ignored by this firmware/interface, or ' +
+            'the write needs a different framing. Nothing was restored because ' +
+            'nothing changed — your settings are untouched.',
+        };
+      }
+
+      // 3. Restore the original and verify.
+      const w2 = await this.writeVerify(ADDR, base);
+      step(
+        'restore-original',
+        `wrote ${base.toString('hex')} -> readback ${w2.readback.toString('hex')}`,
+        w2.match
+      );
+      if (!w2.match) {
+        return {
+          ok: false,
+          steps,
+          error:
+            'WARNING: the test write was confirmed but the RESTORE did not ' +
+            `verify. Flash 0x06..0x07 may currently hold ${w2.readback.toString('hex')} ` +
+            `instead of ${base.toString('hex')}. This field is unused on this ` +
+            'firmware, so behaviour should be unaffected, but re-run the test ' +
+            'or set it via the official software.',
+        };
+      }
+      return { ok: true, steps, error: null };
+    } catch (e) {
+      step('exception', e.message, false);
+      return { ok: false, steps, error: e.message };
+    }
+  }
+
   /** Fetch + parse the 216-byte config blob. */
   async readConfig() {
     const blob = await this.readFlash(0, 0xd8);

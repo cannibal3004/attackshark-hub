@@ -404,6 +404,43 @@ $('#btn-raw-write').addEventListener('click', async () => {
   }
 });
 
+// --- flash-write self-test (guarded cmd 0x07 verification) -----------------
+$('#btn-selftest').addEventListener('click', async () => {
+  if (!connected) {
+    flashMsg('#selftest-msg', 'Connect first', false);
+    return;
+  }
+  const ok = confirm(
+    'Guarded flash-write self-test.\n\n' +
+    'It writes a CHANGED pattern to flash byte 0x06 (unused on this firmware),\n' +
+    'verifies the readback changed, then restores the original and verifies.\n\n' +
+    'This proves cmd 0x07 writes actually reach flash without touching any\n' +
+    'real setting. Continue?'
+  );
+  if (!ok) return;
+  const btn = $('#btn-selftest');
+  btn.disabled = true;
+  $('#selftest-out').textContent = 'Running…';
+  const res = await window.attackshark.flashSelfTest();
+  btn.disabled = false;
+  const lines = (res.steps || []).map(
+    (s) => `${s.ok ? 'OK  ' : 'FAIL'}  ${s.name}: ${s.detail}`
+  );
+  $('#selftest-out').textContent = lines.join('\n');
+  if (res.ok) {
+    flashMsg('#selftest-msg', 'PASS — cmd 0x07 writes verified, original restored');
+  } else {
+    flashMsg('#selftest-msg', 'FAIL — see steps below', false);
+    if (res.error) alert(res.error);
+  }
+  // Refresh config in case anything moved (it shouldn't have).
+  const st = await window.attackshark.status();
+  if (st && st.ok && st.config) {
+    config = st.config;
+    renderStatus(st);
+  }
+});
+
 // --- profile / reset --------------------------------------------------------------
 $('#btn-profile').addEventListener('click', async () => {
   const idx = +$('#profile-select').value;
