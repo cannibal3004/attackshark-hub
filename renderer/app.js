@@ -83,6 +83,12 @@ function renderStatus(s) {
   const v = s.version || {};
   $('#fw-text').textContent = v.major != null ? `v${v.major}.${v.minor}` : '—';
 
+  // Polling rate (confirmed: flash 0x00 = Hz/125)
+  const pollEl = $('#poll-text');
+  if (pollEl && config) {
+    pollEl.textContent = config.pollingHz != null ? config.pollingHz + ' Hz' : '—';
+  }
+
   const sel = $('#profile-select');
   sel.innerHTML = '';
   const count = config ? config.buttonCount : 6;
@@ -96,22 +102,48 @@ function renderStatus(s) {
 }
 
 // --- button map --------------------------------------------------------------
-// NOTE: on this firmware the 0x0C region is the DPI stage records and 0x2C is
-// the DPI-LED colours (confirmed against the official software) — there is no
-// separate button map in the 216-byte config blob. The Buttons tab therefore
-// shows an explanatory note instead of an editable map.
-const BUTTON_NAMES = ['Left', 'Right', 'Middle', 'Back', 'Forward', 'DPI', 'Side1', 'Side2'];
+// CONFIRMED via A/B flash diff: button/action records live at 0x60, stride 4,
+// {type, code, arg, 0x55-sum check}. Codes are bitmask-style button IDs
+// (01=left, 02=right, 04=wheel, 08/10=side...). The official software's
+// "Wheel Click -> Right Click" changed the record at 0x68 from code 04 to 02.
+const BUTTON_CODE_NAMES = {
+  1: 'Left Click', 2: 'Right Click', 4: 'Wheel Click', 8: 'Side/Forward',
+  16: 'Side/Back', 32: 'Btn 32', 64: 'Btn 64', 128: 'Btn 128',
+};
+const BUTTON_TYPE_NAMES = { 1: 'Key', 2: 'Multimedia', 7: 'Special', 8: 'Macro' };
 
 function renderButtons() {
   const wrap = $('#button-map');
   wrap.innerHTML = '';
   if (!config) return;
+  const buttons = config.buttons || [];
+  if (!buttons.length) {
+    const note = document.createElement('p');
+    note.className = 'muted';
+    note.textContent = 'No button records found in the config blob.';
+    wrap.appendChild(note);
+    return;
+  }
+  const table = document.createElement('table');
+  table.innerHTML = '<tr><th>#</th><th>Type</th><th>Code</th><th>Arg</th><th>Check</th></tr>';
+  buttons.forEach((btn, i) => {
+    const tr = document.createElement('tr');
+    const typeName = BUTTON_TYPE_NAMES[btn.type] || ('t' + btn.type);
+    const codeName = BUTTON_CODE_NAMES[btn.code] || ('c' + btn.code);
+    tr.innerHTML = `
+      <td>${i + 1}</td>
+      <td title="type ${btn.type}">${typeName}</td>
+      <td title="code ${btn.code}">${codeName}</td>
+      <td>${btn.arg}</td>
+      <td class="muted">0x${btn.check.toString(16).padStart(2, '0')}</td>`;
+    table.appendChild(tr);
+  });
+  wrap.appendChild(table);
   const note = document.createElement('p');
   note.className = 'muted';
   note.textContent =
-    'This firmware stores DPI stages at 0x0C and DPI-LED colours at 0x2C in the ' +
-    'config blob — there is no separate button map here. Button remapping uses a ' +
-    'different command path (not yet reverse-engineered). See the DPI and Lighting tabs.';
+    'Read-only view of the button/action records at flash 0x60 (confirmed by A/B diff). ' +
+    'Writing button remaps is not yet enabled — the write path is unverified on hardware.';
   wrap.appendChild(note);
 }
 
@@ -162,17 +194,18 @@ function renderDpi() {
 }
 
 $('#btn-dpi-apply').addEventListener('click', async () => {
-  // Write 6 stage records @ 0x0C, stride 4: {code=(DPI/50)-1, 0, 0, 0x55-sum}.
-  // NOTE: writes are UNVERIFIED on real hardware (cmd 0x07) — guarded by the
-  // main-process write path which verifies by re-reading.
+  // Write 6 stage records @ 0x0C, stride 4: {code, code, 0, check} where
+  // code=(DPI/50)-1 and check=(0x55-(code+code))&0xff (code duplicated —
+  // confirmed by A/B diff: 1000->13 13 00 2f, 1600->1f 1f 00 17).
+  // NOTE: writes are UNVERIFIED on real hardware (cmd 0x07).
   let out = [];
   for (let i = 0; i < 6; i++) {
     const el = $('#dpi-' + i);
     const dpi = el && el.value ? +el.value : null;
     if (dpi == null) continue;
     const code = Math.max(0, Math.min(255, Math.round(dpi / 50) - 1));
-    const sum = (code + 0 + 0) & 0xff;
-    out.push(code, 0, 0, (0x55 - sum) & 0xff);
+    const sum = (code + code + 0) & 0xff;
+    out.push(code, code, 0, (0x55 - sum) & 0xff);
   }
   if (!out.length) {
     flashMsg('#dpi-msg', 'Nothing to write', false);

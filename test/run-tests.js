@@ -139,14 +139,15 @@ function buildBlob() {
     blob[i + 2] = b2 & 0xff;
     blob[i + 3] = proto.valueCheck((b0 + b1 + b2) & 0xff);
   };
-  put8(0x00, 1);
+  put8(0x00, proto.pollHzToByte(1000)); // polling rate = Hz/125
   put8(0x02, 6);
   put8(0x04, 2);
-  put8(0x06, 3);
+  put8(0x06, 0);
   put8(0xa9, 8);
-  // 6 DPI stage records @ 0x0C, stride 4: code=(DPI/50)-1
+  // 6 DPI stage records @ 0x0C, stride 4: {code, code, 0, check} — code duplicated
   [1000, 2400, 3200, 5600, 8000, 12800].forEach((dpi, k) => {
-    putRec(0x0c + k * 4, proto.dpiValueToCode(dpi), 0, 0);
+    const code = proto.dpiValueToCode(dpi);
+    putRec(0x0c + k * 4, code, code, 0);
   });
   // 8 DPI-LED colour records @ 0x2C, stride 4: {R,G,B,check}
   const cols = [
@@ -154,17 +155,20 @@ function buildBlob() {
     [0x00, 0xff, 0xff], [0xff, 0x00, 0xff], [0xff, 0x00, 0xff], [0xff, 0x00, 0xff],
   ];
   cols.forEach((c, k) => putRec(0x2c + k * 4, c[0], c[1], c[2]));
+  // button/action records @ 0x60, stride 4: {type, code, arg, check}
+  putRec(0x60, 1, 1, 0);
+  putRec(0x64, 1, 2, 0);
+  putRec(0x68, 1, 4, 0);
   const bar = [0xff, 0x00, 0x00, 0x00, 0xff, 0x00];
   bar.forEach((b, k) => (blob[0xa0 + k] = b));
   blob[0xa6] = proto.valueCheck(bar.reduce((a, b) => a + b, 0) & 0xff);
   return blob;
 }
-test('parseConfig reads scalars + 6 DPI stages + DPI LEDs + LED bar', () => {
+test('parseConfig reads polling + scalars + 6 DPI stages + DPI LEDs + buttons + LED bar', () => {
   const cfg = proto.parseConfig(buildBlob());
-  assert.strictEqual(cfg.deviceId, 1);
+  assert.strictEqual(cfg.pollingHz, 1000);
   assert.strictEqual(cfg.buttonCount, 6);
   assert.strictEqual(cfg.profileIndex, 2);
-  assert.strictEqual(cfg.reportRate, 3);
   assert.strictEqual(cfg.dpiGrade, 8);
   assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
   assert.strictEqual(cfg.dpiLeds.length, 8);
@@ -172,6 +176,8 @@ test('parseConfig reads scalars + 6 DPI stages + DPI LEDs + LED bar', () => {
     cfg.dpiLeds.slice(0, 3).map((l) => [l.r, l.g, l.b]),
     [[0xff, 0, 0], [0, 0xff, 0], [0, 0, 0xff]]
   );
+  assert.strictEqual(cfg.buttons.length, 3);
+  assert.deepStrictEqual(cfg.buttons[0], { type: 1, code: 1, arg: 0, check: proto.valueCheck(2) });
   assert.deepStrictEqual(cfg.ledBar, [0xff, 0x00, 0x00, 0x00, 0xff, 0x00]);
 });
 test('dpi code<->value round-trips', () => {
@@ -181,11 +187,16 @@ test('dpi code<->value round-trips', () => {
   // 42000 exceeds the 8-bit code range -> clamps to max (12800)
   assert.strictEqual(proto.dpiValueToCode(42000), 255);
 });
+test('polling Hz<->byte round-trips', () => {
+  for (const hz of [125, 250, 500, 1000, 2000, 4000, 8000]) {
+    assert.strictEqual(proto.pollByteToHz(proto.pollHzToByte(hz)), hz);
+  }
+});
 test('parseConfig falls back to defaults on corrupted field', () => {
   const blob = buildBlob();
-  blob[1] ^= 0xff; // corrupt device_id check byte
+  blob[1] ^= 0xff; // corrupt polling check byte
   const cfg = proto.parseConfig(blob);
-  assert.strictEqual(cfg.deviceId, 1); // default, not corrupted
+  assert.strictEqual(cfg.pollingHz, 1000); // default, not corrupted
 });
 
 console.log('\n== Python reference cross-check ==');
@@ -227,7 +238,7 @@ console.log('\n== MockDevice end-to-end ==');
   await atest('mock: connect reads config', async () => {
     const mgr = await ConnectionManager.openMock();
     const cfg = await mgr.readConfig();
-    assert.strictEqual(cfg.deviceId, 1);
+    assert.strictEqual(cfg.pollingHz, 1000);
     assert.strictEqual(cfg.buttonCount, 6);
     assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
     await mgr.close();
@@ -243,10 +254,10 @@ console.log('\n== MockDevice end-to-end ==');
   });
   await atest('mock: writeFlash then readConfig reflects change', async () => {
     const mgr = await ConnectionManager.openMock();
-    // Change DPI stage 1 from 1000 to 1600: write a stage record {code,0,0,check}
-    // at 0x0C. code = (1600/50)-1 = 31.
+    // Change DPI stage 1 from 1000 to 1600: write a stage record {code,code,0,check}
+    // at 0x0C. code = (1600/50)-1 = 31; check = 0x55 - (code+code+0).
     const code = 31;
-    const region = Buffer.from([code, 0, 0, (0x55 - code) & 0xff]);
+    const region = Buffer.from([code, code, 0, (0x55 - (code + code)) & 0xff]);
     const ok = await mgr.writeFlash(0x0c, region);
     assert.ok(ok, 'writeFlash returned ok');
     const cfg = await mgr.readConfig();

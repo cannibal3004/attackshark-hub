@@ -146,19 +146,26 @@ function parseFrame(frame) {
 // --- config blob parser ----------------------------------------------------
 /**
  * Parsed device configuration. Offsets are into the 216-byte (0xD8) flash
- * config blob. CONFIRMED against Jamie's real hardware + the official
- * Attack Shark software (2026-12-24):
+ * config blob. CONFIRMED against Jamie's real hardware via controlled A/B
+ * flash diffs (2026-12-24) — change one setting in the official software, dump
+ * flash, diff:
  *
- *   0x00 device_id (byte + 0x55-sum check)
- *   0x02 button_count
- *   0x04 profile_index
- *   0x06 report_rate
- *   0x0C 6 x DPI stage records, stride 4: {code, ?, ?, 0x55-sum check}
- *        DPI = (code + 1) * 50   (verified: 0x13->1000, 0x2f->2400,
- *        0x3f->3200, 0x6f->5600, 0x9f->8000). The 42000 stage is an outlier
- *        (8-bit code maxes at 12800) — stored differently, left as raw.
+ *   0x00 polling rate = Hz / 125   (byte + 0x55-value check)
+ *        verified: 4000Hz->0x20(32), 2000Hz->0x10(16). NOT device_id (an
+ *        earlier misreading); it changes with the polling-rate setting.
+ *   0x02 button_count (byte + check)
+ *   0x04 profile_index (byte + check)
+ *   0x06 (byte + check; unused / zero on this firmware)
+ *   0x0C 6 x DPI stage records, stride 4: {code, code, 0, check}
+ *        DPI = (code + 1) * 50. The code byte is DUPLICATED in bytes 0 and 1,
+ *        and the check is (0x55 - (code + code + 0)) & 0xff.
+ *        verified: 1000->code 0x13 (13 13 00 2f), 1600->code 0x1f (1f 1f 00 17).
+ *        The 42000 stage is an outlier (8-bit code maxes at 12800).
  *   0x2C 8 x DPI-LED colour records, stride 4: {R, G, B, 0x55-sum check}
  *        (verified: red/green/blue/yellow/cyan/magenta match the software)
+ *   0x60 button/action records, stride 4: {type, code, arg, 0x55-sum check}
+ *        verified: wheel-click->right-click changed the record at 0x68 from
+ *        {01,04,00,50} to {01,02,00,52}. Codes 01/02/04/08/10 = button IDs.
  *   0xA0 LED bar: 6 bytes + 0x55-sum check @0xA6, mode byte @0xA7 + check @0xA8
  *   0xA9 dpi grade (current-stage index)
  *
@@ -167,6 +174,7 @@ function parseFrame(frame) {
  */
 const DPI_BASE = 0x0c; // 6 DPI stage records, stride 4
 const DPI_LED_BASE = 0x2c; // 8 DPI-LED colour records, stride 4
+const BUTTON_BASE = 0x60; // button/action records, stride 4
 
 /** Decode a DPI stage code byte to a DPI value: (code + 1) * 50. */
 function dpiCodeToValue(code) {
@@ -177,19 +185,25 @@ function dpiValueToCode(dpi) {
   const code = Math.round(dpi / 50) - 1;
   return Math.max(0, Math.min(255, code));
 }
+/** Decode the polling-rate byte at 0x00 to Hz: value * 125. */
+function pollByteToHz(v) {
+  return v * 125;
+}
+/** Encode a polling rate in Hz to the byte at 0x00: Hz / 125, clamped 0..255. */
+function pollHzToByte(hz) {
+  return Math.max(0, Math.min(255, Math.round(hz / 125)));
+}
 
 function parseConfig(blob) {
   const cfg = {
-    deviceId: 1,
+    pollingHz: 1000,
     buttonCount: 6,
     profileIndex: 2,
-    reportRate: 0,
     dpiGrade: 8,
     dpiStages: [], // decoded DPI values, one per stage record
-    dpiStageRaw: [], // raw {code, arg, check} per stage record
+    dpiStageRaw: [], // raw {code, check} per stage record
     dpiLeds: [], // {r,g,b,check} per colour record
-    buttons: [], // primary layer, 8 x {type, code, arg}
-    buttonsSecondary: [], // secondary layer
+    buttons: [], // {type, code, arg, check} per button record
     ledBar: [0xff, 0xff, 0xff, 0x00, 0x00, 0x00],
     raw: Buffer.from(blob),
   };
@@ -207,17 +221,18 @@ function parseConfig(blob) {
     return { b0: blob[i], b1: blob[i + 1], b2: blob[i + 2], check: blob[i + 3] };
   };
 
-  cfg.deviceId = field8(0x00, 1);
+  // 0x00 = polling rate (Hz/125), verified by the 4000->2000 diff.
+  cfg.pollingHz = pollByteToHz(field8(0x00, 8));
   cfg.buttonCount = field8(0x02, 6);
   cfg.profileIndex = field8(0x04, 2);
-  cfg.reportRate = field8(0x06, 0);
   cfg.dpiGrade = field8(0xa9, 8);
 
-  // DPI stages: 6 records at 0x0C, stride 4. DPI = (code + 1) * 50.
+  // DPI stages: 6 records at 0x0C, stride 4 {code, code, 0, check}.
+  // DPI = (code + 1) * 50. Read code from byte 0 (byte 1 duplicates it).
   for (let k = 0; k < 6; k++) {
     const rec = readRec(DPI_BASE + k * 4);
     if (rec) {
-      cfg.dpiStageRaw.push({ code: rec.b0, arg: rec.b2, check: rec.check });
+      cfg.dpiStageRaw.push({ code: rec.b0, check: rec.check });
       cfg.dpiStages.push(dpiCodeToValue(rec.b0));
     } else {
       cfg.dpiStageRaw.push(null);
@@ -235,12 +250,17 @@ function parseConfig(blob) {
     }
   }
 
-  // Button maps: the 0x0C/0x2C regions ARE the DPI stage / LED records above;
-  // there is no separate button map in this firmware's blob. Keep `buttons`
-  // empty so the UI does not show a bogus map (the vendor stores button
-  // config elsewhere / via a different command path).
-  cfg.buttons = [];
-  cfg.buttonsSecondary = [];
+  // Button/action records: stride 4 at 0x60, {type, code, arg, check}.
+  // Read until a record fails its check (terminator) or we hit 16 records.
+  for (let k = 0; k < 16; k++) {
+    const i = BUTTON_BASE + k * 4;
+    if (i + 3 >= blob.length) break;
+    const rec = readRec(i);
+    if (!rec) break; // terminator / end of button region
+    // Skip fully-empty records (type 0) but keep reading past them.
+    if (rec.b0 === 0 && rec.b1 === 0 && rec.b2 === 0) continue;
+    cfg.buttons.push({ type: rec.b0, code: rec.b1, arg: rec.b2, check: rec.check });
+  }
 
   if (blob.length > 0xa6) {
     const sum6 = (blob[0xa0] + blob[0xa1] + blob[0xa2] + blob[0xa3] + blob[0xa4] + blob[0xa5]) & 0xff;
@@ -277,8 +297,11 @@ module.exports = {
   INTERFACE_ID,
   DPI_BASE,
   DPI_LED_BASE,
+  BUTTON_BASE,
   dpiCodeToValue,
   dpiValueToCode,
+  pollByteToHz,
+  pollHzToByte,
   checksum,
   valueCheck,
   frameValid,

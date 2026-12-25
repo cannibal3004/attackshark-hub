@@ -50,25 +50,28 @@ class MockDevice {
   }
 
   _seedConfig() {
-    // Mirror the CONFIRMED layout (see protocol.js parseConfig):
-    //   0x00 device_id, 0x02 button_count, 0x04 profile, 0x06 report_rate,
-    //   0x0C 6 x DPI stage records {code,?,?,check}, DPI=(code+1)*50,
+    // Mirror the CONFIRMED layout (see protocol.js parseConfig), validated
+    // against Jamie's real-hardware A/B flash diffs:
+    //   0x00 polling rate = Hz/125 (+check), 0x02 button_count, 0x04 profile,
+    //   0x0C 6 x DPI stage records {code, code, 0, check}, DPI=(code+1)*50,
     //   0x2C 8 x DPI-LED colour records {R,G,B,check},
+    //   0x60 button/action records {type, code, arg, check},
     //   0xA0 LED bar (6 bytes + check), 0xA9 dpi grade.
-    this._setField8(0x00, 1); // device id
+    this.flash[0x00] = 8; // polling: 1000 Hz / 125 = 8
+    this.flash[0x01] = valueCheck(8);
     this._setField8(0x02, 6); // button count
     this._setField8(0x04, 2); // current profile index
-    this._setField8(0x06, 3); // report rate
+    this._setField8(0x06, 0);
     this._setField8(0xa9, 8); // dpi grade
-    // 6 DPI stage records @ 0x0C, stride 4: {code, 0, 0, 0x55-sum}
+    // 6 DPI stage records @ 0x0C, stride 4: {code, code, 0, check}
     const stageDpis = [1000, 2400, 3200, 5600, 8000, 12800];
     stageDpis.forEach((dpi, k) => {
       const i = 0x0c + k * 4;
       const code = dpiValueToCode(dpi);
       this.flash[i] = code;
-      this.flash[i + 1] = 0;
+      this.flash[i + 1] = code; // code duplicated
       this.flash[i + 2] = 0;
-      this.flash[i + 3] = valueCheck((code + 0 + 0) & 0xff);
+      this.flash[i + 3] = valueCheck((code + code) & 0xff);
     });
     // 8 DPI-LED colour records @ 0x2C, stride 4: {R,G,B, 0x55-sum}
     const ledColors = [
@@ -81,6 +84,15 @@ class MockDevice {
       this.flash[i + 1] = c[1];
       this.flash[i + 2] = c[2];
       this.flash[i + 3] = valueCheck((c[0] + c[1] + c[2]) & 0xff);
+    });
+    // button/action records @ 0x60, stride 4: {type, code, arg, check}
+    const btns = [[1, 1, 0], [1, 2, 0], [1, 4, 0]];
+    btns.forEach((b, k) => {
+      const i = 0x60 + k * 4;
+      this.flash[i] = b[0];
+      this.flash[i + 1] = b[1];
+      this.flash[i + 2] = b[2];
+      this.flash[i + 3] = valueCheck((b[0] + b[1] + b[2]) & 0xff);
     });
     // LED bar @ 0xa0
     const bar = [0xff, 0x00, 0x00, 0x00, 0xff, 0x00];
