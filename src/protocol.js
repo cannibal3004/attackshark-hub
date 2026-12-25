@@ -285,13 +285,38 @@ function dpiValueToCode(dpi) {
   const s = dpiValueToStage(dpi);
   return s ? s.b0 : null;
 }
-/** Decode the polling-rate byte at 0x00 to Hz: value * 125. */
+// --- polling rate (flash 0x00) ---------------------------------------------
+// Vendor mapping, VERIFIED two ways (2026-12-25):
+//  1. Jamie's A/B flash dumps: official set 2000Hz -> byte 0x10, 4000Hz -> 0x20.
+//  2. The vendor's own Language/en.json "ReportRates" table (mouse/sensor):
+//       value 8 -> 125Hz, 4 -> 250Hz, 2 -> 500Hz, 1 -> 1000Hz,
+//       16 -> 2000Hz, 32 -> 4000Hz, 64 -> 8000Hz
+//     (the vendor UI sends/stores these `value` bytes directly).
+// The low rates count DOWN the bit positions (1000/2^n), the high rates count
+// UP (125*2^n). NOTE: this mapping is SELF-INVERSE on the valid set, so
+// encode and decode are the same lookup. The earlier "Hz/125" rule was an
+// unverified guess and swapped the four low rates (125<->1000, 250<->500);
+// Jamie caught it by setting each rate in our app and reading it in the
+// official software. Bytes outside the table are undefined on this firmware.
+const POLL_HZ_TABLE = [
+  { byte: 0x01, hz: 1000 },
+  { byte: 0x02, hz: 500 },
+  { byte: 0x04, hz: 250 },
+  { byte: 0x08, hz: 125 },
+  { byte: 0x10, hz: 2000 },
+  { byte: 0x20, hz: 4000 },
+  { byte: 0x40, hz: 8000 },
+];
+
+/** Decode the polling-rate byte at flash 0x00 to Hz. null if not a valid byte. */
 function pollByteToHz(v) {
-  return v * 125;
+  const e = POLL_HZ_TABLE.find((e) => e.byte === (v & 0xff));
+  return e ? e.hz : null;
 }
-/** Encode a polling rate in Hz to the byte at 0x00: Hz / 125, clamped 0..255. */
+/** Encode a polling rate in Hz to the byte at flash 0x00. null if not a valid rate. */
 function pollHzToByte(hz) {
-  return Math.max(0, Math.min(255, Math.round(hz / 125)));
+  const e = POLL_HZ_TABLE.find((e) => e.hz === hz);
+  return e ? e.byte : null;
 }
 
 function parseConfig(blob) {
@@ -321,7 +346,9 @@ function parseConfig(blob) {
     return { b0: blob[i], b1: blob[i + 1], b2: blob[i + 2], check: blob[i + 3] };
   };
 
-  // 0x00 = polling rate (Hz/125), verified by the 4000->2000 diff.
+  // 0x00 = polling rate. Vendor table (Language/en.json ReportRates, confirmed
+  // by Jamie's A/B dumps): byte 1=1000, 2=500, 4=250, 8=125, 16=2000, 32=4000,
+  // 64=8000 Hz. Bytes outside the table decode to null (unknown).
   cfg.pollingHz = pollByteToHz(field8(0x00, 8));
   // 0x02 = ACTIVE DPI stage count (1-6), verified by the dropdown dumps.
   cfg.dpiStageCount = field8(0x02, 6);

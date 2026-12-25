@@ -24,6 +24,7 @@ const {
   checksum,
   valueCheck,
   dpiValueToStage,
+  pollByteToHz,
 } = require('./protocol');
 
 // ---------------------------------------------------------------------------
@@ -93,15 +94,16 @@ class MockDevice {
   _seedConfig() {
     // Mirror the CONFIRMED layout (see protocol.js parseConfig), validated
     // against Jamie's real-hardware A/B flash diffs:
-    //   0x00 polling rate = Hz/125 (+check), 0x02 active DPI stage count,
+    //   0x00 polling rate byte (vendor table: 1=1000, 2=500, 4=250, 8=125,
+    //       16=2000, 32=4000, 64=8000 Hz) (+check), 0x02 active DPI stage count,
     //   0x0C 6 x DPI stage records {code, code, mode, check} with mode-byte
     //       ranges (0x00: 50..12800 step 50, 0x44: 12850..25600 step 50,
     //       0x55: 25700..51200 step 100),
     //   0x2C 8 x DPI-LED colour records {R,G,B,check},
     //   0x60 button/action records {type, code, arg, check},
     //   0xA0 LED bar (6 bytes + check), 0xA9 dpi grade.
-    this.flash[0x00] = 8; // polling: 1000 Hz / 125 = 8
-    this.flash[0x01] = valueCheck(8);
+    this.flash[0x00] = 16; // polling: byte 0x10 = 2000 Hz (vendor table)
+    this.flash[0x01] = valueCheck(16);
     this._setField8(0x02, 6); // active DPI stage count (1-6)
     this.flash[0x04] = 0; // auxiliary byte (0 on firmware <= 25600)
     this.flash[0x05] = valueCheck(0);
@@ -784,19 +786,25 @@ class ConnectionManager {
         return { ok: false, steps, error: 'baseline read failed — is the device connected?' };
       }
       const baseVal = base[0];
-      const baseHz = baseVal * 125;
+      const baseHz = pollByteToHz(baseVal);
+      if (baseHz == null) {
+        step('baseline-read', `polling byte 0x${baseVal.toString(16).padStart(2, '0')} is not a valid rate`, false);
+        return { ok: false, steps, error: 'current polling byte is not a known rate — set it via the official software first' };
+      }
       step('baseline-read', `polling field 0 = 0x${baseVal.toString(16).padStart(2, '0')} (${baseHz} Hz)`, true);
 
       // 2. Write a DIFFERENT polling value. Pick a valid alternate: if current
-      // is 1000Hz (0x08), switch to 2000Hz (0x10); else switch to 1000Hz.
-      const altVal = baseVal === 0x10 ? 0x08 : 0x10;
+      // is 2000Hz (byte 0x10), switch to 1000Hz (byte 0x01); else switch to
+      // 2000Hz (byte 0x10). Both are valid rates on every firmware.
+      const altVal = baseVal === 0x10 ? 0x01 : 0x10;
+      const altHz = pollByteToHz(altVal);
       const altData = Buffer.from([altVal, valueCheck(altVal)]);
       const w1 = await this.writeField(FIELD, altData);
       const rb1 = await this.readFlash(0x00, 2);
       const changed = rb1.length >= 1 && rb1[0] === altVal;
       step(
         'write-changed',
-        `wrote field 0 = 0x${altVal.toString(16).padStart(2, '0')} (${altVal * 125} Hz) -> ` +
+        `wrote field 0 = 0x${altVal.toString(16).padStart(2, '0')} (${altHz} Hz) -> ` +
           `readback 0x${rb1.length >= 1 ? rb1[0].toString(16).padStart(2, '0') : '??'} ` +
           `(ack=${w1 ? 'yes' : 'no'})`,
         changed
@@ -829,7 +837,7 @@ class ConnectionManager {
           steps,
           error:
             'WARNING: the test write was confirmed but the RESTORE did not verify. ' +
-            `Polling may currently be ${altVal * 125} Hz instead of ${baseHz} Hz. ` +
+            `Polling may currently be ${altHz} Hz instead of ${baseHz} Hz. ` +
             'This is a harmless setting, but re-run the test or set it via the ' +
             'official software to be sure.',
         };

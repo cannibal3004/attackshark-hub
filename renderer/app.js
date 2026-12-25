@@ -454,7 +454,11 @@ $('#btn-poll').addEventListener('click', async () => {
     return;
   }
   const hz = +$('#poll-select').value;
-  const byte = Math.round(hz / 125) & 0xff;
+  const byte = window.attackshark.pollHzToByte(hz);
+  if (byte == null) {
+    flashMsg('#poll-msg', `${hz} Hz is not a supported rate`, false);
+    return;
+  }
   // Write field 0 (polling rate, flash 0x00) = {value, check}. The write is
   // VERIFIED by readback in the main process — we never claim success on an
   // ignored write.

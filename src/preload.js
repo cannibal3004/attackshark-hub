@@ -22,6 +22,9 @@ contextBridge.exposeInMainWorld('attackshark', {
     ipcRenderer.on('as:log', (_evt, entry) => cb(entry));
   },
   // Pure protocol helpers (no I/O) for the renderer: encode a DPI value to a
-  // stage record {b0, mode} or null if not encodable.
+  // stage record {b0, mode} or null if not encodable; polling rate to its
+  // flash byte or null if unsupported.
   dpiValueToStage: (dpi) => proto.dpiValueToStage(dpi),
+  pollHzToByte: (hz) => proto.pollHzToByte(hz),
+  pollByteToHz: (b) => proto.pollByteToHz(b),
 });

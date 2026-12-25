@@ -139,7 +139,7 @@ function buildBlob() {
     blob[i + 2] = b2 & 0xff;
     blob[i + 3] = proto.valueCheck((b0 + b1 + b2) & 0xff);
   };
-  put8(0x00, proto.pollHzToByte(1000)); // polling rate = Hz/125
+  put8(0x00, proto.pollHzToByte(1000)); // polling byte 0x01 = 1000 Hz (vendor table)
   put8(0x02, 6); // DPI stage count (active stages; 1-6)
   put8(0x04, 0); // auxiliary byte (0 on firmware <= 25600)
   put8(0x06, 0);
@@ -245,10 +245,25 @@ test('0x02 = active DPI stage count (Jamie\'s dropdown dumps 6/5/4/3)', () => {
   assert.strictEqual(proto.valueCheck(4), 0x51);
   assert.strictEqual(proto.valueCheck(3), 0x52);
 });
-test('polling Hz<->byte round-trips', () => {
-  for (const hz of [125, 250, 500, 1000, 2000, 4000, 8000]) {
-    assert.strictEqual(proto.pollByteToHz(proto.pollHzToByte(hz)), hz);
+test('polling Hz<->byte matches the vendor table (Language/en.json ReportRates)', () => {
+  // Vendor mapping, confirmed by Jamie's A/B dumps AND the vendor's own
+  // en.json: 8->125, 4->250, 2->500, 1->1000, 16->2000, 32->4000, 64->8000.
+  // The low rates count DOWN the bit positions, the high rates UP. The old
+  // "Hz/125" rule swapped the four low rates (125<->1000, 250<->500).
+  const table = [
+    [8, 125], [4, 250], [2, 500], [1, 1000],
+    [16, 2000], [32, 4000], [64, 8000],
+  ];
+  for (const [byte, hz] of table) {
+    assert.strictEqual(proto.pollByteToHz(byte), hz, `decode 0x${byte.toString(16)}`);
+    assert.strictEqual(proto.pollHzToByte(hz), byte, `encode ${hz}Hz`);
+    assert.strictEqual(proto.pollByteToHz(proto.pollHzToByte(hz)), hz, `round-trip ${hz}`);
   }
+  // Bytes outside the table are undefined -> null, not a bogus rate.
+  assert.strictEqual(proto.pollByteToHz(0x03), null);
+  assert.strictEqual(proto.pollByteToHz(0x00), null);
+  assert.strictEqual(proto.pollHzToByte(1500), null);
+  assert.strictEqual(proto.pollHzToByte(0), null);
 });
 test('stage records decode through parseConfig with mode bytes', () => {
   // Blob with slot 6 = 42000 (a3 a3 55), 0x04 = 0 — decode must yield 42000.
@@ -272,7 +287,9 @@ test('parseConfig falls back to defaults on corrupted field', () => {
   const blob = buildBlob();
   blob[1] ^= 0xff; // corrupt polling check byte
   const cfg = proto.parseConfig(blob);
-  assert.strictEqual(cfg.pollingHz, 1000); // default, not corrupted
+  // Corrupted check -> field8 falls back to the default byte 8 = 125 Hz (the
+  // vendor table value for byte 8), NOT the old Hz/125 guess of 1000.
+  assert.strictEqual(cfg.pollingHz, 125);
 });
 
 console.log('\n== Python reference cross-check ==');
@@ -376,7 +393,7 @@ console.log('\n== MockDevice end-to-end ==');
   await atest('mock: connect reads config', async () => {
     const mgr = await ConnectionManager.openMock();
     const cfg = await mgr.readConfig();
-    assert.strictEqual(cfg.pollingHz, 1000);
+    assert.strictEqual(cfg.pollingHz, 2000); // mock seeds byte 0x10 = 2000 Hz
     assert.strictEqual(cfg.dpiStageCount, 6);
     assert.deepStrictEqual(cfg.dpiStages, [1000, 2400, 3200, 5600, 8000, 12800]);
     await mgr.close();
@@ -392,12 +409,13 @@ console.log('\n== MockDevice end-to-end ==');
   });
   await atest('mock: writeFlashVerified (polling) then readConfig reflects change', async () => {
     const mgr = await ConnectionManager.openMock();
-    // Change polling rate from 1000Hz (0x08) to 2000Hz (0x10) via the verified
-    // write path (write + readback + match). Field 0 = polling at blob 0x00.
-    const res = await mgr.writeFlashVerified(0x00, Buffer.from([0x10, 0x55 - 0x10]));
+    // Mock seeds byte 0x10 = 2000 Hz (vendor table). Change it to 1000 Hz
+    // (byte 0x01) via the verified write path (write + readback + match).
+    // Field 0 = polling at blob 0x00.
+    const res = await mgr.writeFlashVerified(0x00, Buffer.from([0x01, 0x55 - 0x01]));
     assert.ok(res.ok, 'writeFlashVerified ok: ' + res.error);
     assert.ok(res.verified, 'readback matched');
-    assert.strictEqual(res.config.pollingHz, 2000, 'polling updated to 2000Hz');
+    assert.strictEqual(res.config.pollingHz, 1000, 'polling updated to 1000Hz');
     await mgr.close();
   });
   await atest('mock: writeFlashVerified to unknown address FAILS verification', async () => {
@@ -413,12 +431,12 @@ console.log('\n== MockDevice end-to-end ==');
   });
   await atest('mock: writeField (polling) then readConfig reflects change', async () => {
     const mgr = await ConnectionManager.openMock();
-    // Change polling rate from 1000Hz (0x08) to 2000Hz (0x10) via the vendor
-    // field-write path (field 0 = polling). The mock maps field 0 -> blob 0x00.
-    const ok = await mgr.writeField(0x00, Buffer.from([0x10, 0x55 - 0x10]));
+    // Change polling rate from 2000Hz (byte 0x10) to 1000Hz (byte 0x01) via
+    // the vendor field-write path (field 0 = polling). Mock maps 0x00 -> blob.
+    const ok = await mgr.writeField(0x00, Buffer.from([0x01, 0x55 - 0x01]));
     assert.ok(ok, 'writeField returned ok');
     const cfg = await mgr.readConfig();
-    assert.strictEqual(cfg.pollingHz, 2000, 'polling updated to 2000Hz');
+    assert.strictEqual(cfg.pollingHz, 1000, 'polling updated to 1000Hz');
     await mgr.close();
   });
   await atest('mock: writeField to unknown index is ignored (no change)', async () => {
