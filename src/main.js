@@ -54,7 +54,7 @@ function createWindow() {
     minWidth: 800,
     minHeight: 560,
     title: 'Attack Shark Hub',
-    backgroundColor: '#14161a',
+    backgroundColor: '#0a0c10',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

@@ -18,7 +18,7 @@
     <div class="conn">
       <span id="status-dot" class="dot off"></span>
       <span id="status-text">Disconnected</span>
-      <button id="btn-connect">Connect</button>
+      <button id="btn-connect" class="primary">Connect</button>
       <button id="btn-mock" title="Run against the built-in simulator">Demo</button>
     </div>
   </header>
@@ -62,19 +62,25 @@
             <option value="4000">4000 Hz</option>
             <option value="8000">8000 Hz</option>
           </select>
-          <button id="btn-poll" class="primary">Apply polling rate</button>
+          <div class="row">
+            <button id="btn-poll" class="primary">Apply polling rate</button>
+          </div>
           <span id="poll-msg" class="muted"></span>
           <p class="muted">from flash 0x00 (Hz/125); verified by readback</p>
         </div>
         <div class="card">
           <h3>Profile</h3>
           <select id="profile-select"></select>
-          <button id="btn-profile" class="primary">Apply profile</button>
+          <div class="row">
+            <button id="btn-profile" class="primary">Apply profile</button>
+          </div>
         </div>
         <div class="card danger">
           <h3>Factory reset</h3>
           <p class="muted">Clears the on-device config and reloads defaults.</p>
-          <button id="btn-reset">Reset to defaults</button>
+          <div class="row">
+            <button id="btn-reset" class="danger-btn">Reset to defaults</button>
+          </div>
         </div>
       </div>
     </section>
@@ -158,6 +164,7 @@
       </div>
       <pre id="selftest-out" class="muted" style="white-space:pre-wrap"></pre>
     </section>
+
     <!-- DEBUG -->
     <section id="tab-debug" class="panel">
       <p class="muted">
